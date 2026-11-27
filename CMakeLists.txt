@@ -1,14 +1,30 @@
+# ESP-IDF first evaluates components in CMake script mode to collect their
+# dependencies. Register the component before configuring a standalone build.
+if(ESP_PLATFORM)
+  include("${CMAKE_CURRENT_LIST_DIR}/lib/sources.cmake")
+  list(TRANSFORM SMB2_CORE_SOURCES PREPEND "lib/")
+  idf_component_register(SRCS ${SMB2_CORE_SOURCES}
+                         INCLUDE_DIRS include include/smb2
+                         PRIV_INCLUDE_DIRS lib include/esp
+                         PRIV_REQUIRES esp_wifi lwip)
+  if(NOT CMAKE_BUILD_EARLY_EXPANSION)
+    target_compile_definitions(${COMPONENT_LIB} PRIVATE HAVE_CONFIG_H NEED_READV
+                               NEED_WRITEV NEED_GETLOGIN_R "_U_=__attribute__((unused))")
+  endif()
+  return()
+endif()
+
 if(NOT ESP_PLATFORM)
   
   if(CMAKE_SYSTEM_NAME MATCHES NintendoSwitch OR CMAKE_SYSTEM_NAME MATCHES Nintendo3DS OR CMAKE_SYSTEM_NAME MATCHES dreamcast OR CMAKE_SYSTEM_NAME MATCHES NintendoGameCube OR CMAKE_SYSTEM_NAME MATCHES NintendoDS OR CMAKE_SYSTEM_NAME MATCHES NintendoWii OR CMAKE_SYSTEM_NAME MATCHES CafeOS)
     cmake_minimum_required(VERSION 3.13)
   elseif(VITA)
-    cmake_minimum_required(VERSION 3.2)  
+    cmake_minimum_required(VERSION 3.10)
   elseif(PICO_BOARD)
     cmake_minimum_required(VERSION 3.12)
     message(STATUS "Configuring libsmb2 for ${PICO_BOARD}")
   else()
-    cmake_minimum_required(VERSION 3.5)
+    cmake_minimum_required(VERSION 3.10)
   endif()
 
   if(NOT IOP AND BUILD_IRX)
@@ -40,8 +56,12 @@ if(NOT ESP_PLATFORM)
     set(PACKAGE_TARNAME "${PACKAGE}")
     set(PACKAGE_URL "https://github.com/sahlberg/libsmb2")
   endif()
-  configure_file(libsmb2.pc.in libsmb2.pc @ONLY)
 endif()
+
+  # Names used by CMake for hosted Unix targets with the POSIX utilities.
+  if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|GNU|Darwin|.*BSD|DragonFly|SunOS|Solaris|Android)$")
+    set(SMB2_HOSTED_UNIX ON)
+  endif()
 
   if(NOT ESP_PLATFORM)
     set(SOVERSION 7 CACHE STRING "" FORCE)
@@ -60,8 +80,7 @@ endif()
       # The utilities need a hosted POSIX system (poll.h, a full libc), so
       # only build them by default there: not on Windows, the consoles or
       # the embedded targets.
-      if(CMAKE_SYSTEM_NAME MATCHES "^(Linux|Darwin|.*BSD|DragonFly|SunOS|Solaris|Android)$"
-         AND NOT PS4 AND NOT PICO_BOARD)
+      if(SMB2_HOSTED_UNIX AND NOT PS4 AND NOT PICO_BOARD)
         set(ENABLE_UTILS_DEFAULT ON)
       else()
         set(ENABLE_UTILS_DEFAULT OFF)
@@ -73,9 +92,9 @@ endif()
   endif()
 
   # Full DCE/RPC is a separate project (libdcerpc/) with its own version
-  # and releases. It is Linux only for now, and can never be built on
-  # Windows since its symbols collide with Microsoft RPC.
-  if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR ESP_PLATFORM OR PICO_BOARD OR IOP OR BUILD_IRX)
+  # and releases. It is Linux and FreeBSD only for now, and can never be
+  # built on Windows since its symbols collide with Microsoft RPC.
+  if(NOT CMAKE_SYSTEM_NAME MATCHES "^(Linux|FreeBSD)$" OR ESP_PLATFORM OR PICO_BOARD OR IOP OR BUILD_IRX)
     set(ENABLE_LIBDCERPC OFF)
   else()
     option(ENABLE_LIBDCERPC "Build libdcerpc (full DCE/RPC; depends on libsmb2)" ON)
@@ -96,51 +115,29 @@ endif()
     endif()
   endif()
 
-  # Kerberos. On Apple with GSS.framework, link only that framework (and
-  # Kerberos.framework); see the block below for why the two paths must
-  # not mix. Otherwise we use gss_* symbols from gssapi_krb5 and krb5_*
-  # symbols from krb5 directly (gssapi_krb5 only imports the latter, it
-  # does not define them). FindGSSAPI links krb5 too whenever it can
-  # find it separately, same as the autotools build; see its comments
-  # for why that's best-effort rather than required.
-  #
-  # This used to be probed on linux only, with ios looking for gssapi
-  # instead, so on macos and the BSDs the header check in ConfigureChecks
-  # still compiled the kerberos code in and then there was nothing to link
-  # it against. That is issue #413. It went unnoticed on linux because an
-  # ELF shared library may carry undefined symbols, while the macos linker
-  # refuses them.
-  if(CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin|.*BSD|Solaris|Android" OR IOS)
+  set(core_DEPENDS "")
+  # The Apple GSS and Kerberos APIs must come from the same SDK.
+  # Other platforms use the matching GSSAPI and krb5 libraries found below.
+  if(APPLE OR SMB2_HOSTED_UNIX)
     if(ENABLE_LIBKRB5 OR ENABLE_GSSAPI)
-      set(_SMB2_GSS_FRAMEWORK FALSE)
       if(APPLE)
         include(CheckIncludeFile)
         check_include_file("GSS/GSS.h" HAVE_GSS_GSS_H)
-        if(HAVE_GSS_GSS_H)
-          set(_SMB2_GSS_FRAMEWORK TRUE)
-        endif()
       endif()
-      if(_SMB2_GSS_FRAMEWORK)
-        # When GSS.framework is what we compile against, link *only* the
-        # framework (and Kerberos.framework for the krb5_* API), never
-        # -lgssapi_krb5/-lkrb5. Those plain library names are found by
-        # searching the whole library path, so on a system with a
-        # package manager (MacPorts, Homebrew, ...) they can just as
-        # easily resolve to a completely unrelated MIT/Heimdal krb5
-        # install as to Apple's own. That wouldn't just be untidy: it
-        # would run code compiled against GSS.framework's header (and
-        # gated on GSS.framework's specific limitations, e.g. no
-        # gss_set_neg_mechs, no s4u2self proxy credentials) against a
-        # different implementation that doesn't actually share those
-        # limitations. Frameworks are found via the framework search
-        # path, not -L, so this keeps header and implementation
-        # guaranteed to match, regardless of what else the library
-        # search path turns up.
-        set(core_DEPENDS "-framework GSS" "-framework Kerberos" CACHE STRING "" FORCE)
+      if(APPLE AND HAVE_GSS_GSS_H)
+        check_include_file("krb5/krb5.h" HAVE_LIBKRB5)
+        find_library(SMB2_KERBEROS_FRAMEWORK Kerberos)
+        if(ENABLE_LIBKRB5 AND HAVE_LIBKRB5 AND SMB2_KERBEROS_FRAMEWORK)
+          set(core_DEPENDS "-framework GSS" "-framework Kerberos")
+        else()
+          message(STATUS "Apple Kerberos backend unavailable or disabled")
+          set(ENABLE_LIBKRB5 OFF)
+          set(ENABLE_GSSAPI OFF)
+        endif()
       else()
         find_package(GSSAPI)
         if(GSSAPI_FOUND)
-          set(core_DEPENDS ${GSSAPI_LIBRARIES} CACHE STRING "" FORCE)
+          set(core_DEPENDS ${GSSAPI_LIBRARIES})
         else()
           # Compiling the kerberos paths in when there is no library to link
           # them against only moves the failure to link time, so build
@@ -218,13 +215,6 @@ endif()
             include/smb2
             include/picow
     )
-    elseif(ESP_PLATFORM)
-      set(COMPONENT_ADD_INCLUDEDIRS
-      "lib"
-      include
-      include/smb2
-      include/esp
-     )
     else()
       include_directories(${CMAKE_CURRENT_BINARY_DIR}
                         include
@@ -243,8 +233,11 @@ endif()
     endif()
 
     if(CMAKE_SYSTEM_NAME MATCHES Windows)
-      list(APPEND CORE_LIBRARIES ws2_32.lib)
-      add_definitions(-DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -DHAVE_LINGER -DNEED_GETLOGIN_R -DNEED_GETPID -DNEED_RANDOM -DNEED_SRANDOM)
+      list(APPEND CORE_LIBRARIES ws2_32)
+      if(NOT WINCE)
+        list(APPEND CORE_LIBRARIES bcrypt)
+      endif()
+      add_definitions(-DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS -DHAVE_LINGER -DNEED_GETLOGIN_R -DNEED_GETPID)
       # Overlapped I/O on the caller's I/O completion port, see
       # smb2_iocp_attach(). config.h is not used here, so define it for
       # every source: it changes the layout of struct smb2_context.
@@ -273,6 +266,7 @@ endif()
     elseif(CMAKE_SYSTEM_NAME MATCHES CafeOS)
       add_definitions(-DNEED_READV -DNEED_WRITEV -DNEED_GETLOGIN_R)
     elseif(PS4)
+      list(APPEND core_DEPENDS SceSysmodule SceRandom)
       add_definitions(-DPS4_PLATFORM)
       set(CMAKE_C_FLAGS "-funwind-tables")
       #-fuse-init-array -emit-llvm broken...
@@ -284,7 +278,7 @@ endif()
         add_definitions(-DPS2RPC)
       endif()      
     elseif(IOP)
-      add_definitions(-G 0 -DHAVE_CONFIG_H -DNEED_BE64TOH -DNEED_STRDUP -DNEED_READV -DNEED_WRITEV -DNEED_POLL -DNEED_GETPID -DNEED_RANDOM -DNEED_SRANDOM -DNEED_GETLOGIN_R -DHAVE_SYS_FCNTL_H)
+      add_definitions(-G 0 -DHAVE_CONFIG_H -DNEED_BE64TOH -DNEED_STRDUP -DNEED_READV -DNEED_WRITEV -DNEED_POLL -DNEED_GETPID -DNEED_GETLOGIN_R -DHAVE_SYS_FCNTL_H)
       if(IOP AND BUILD_IRX)
         add_definitions(-D__ps2sdk_iop__)
         if(DEBUG)
@@ -296,17 +290,13 @@ endif()
       set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wall -fno-builtin -msoft-float -mno-explicit-relocs")
       include_directories(${CMAKE_CURRENT_BINARY_DIR} include/ps2)
     elseif(VITA)
+      list(APPEND core_DEPENDS SceLibKernel_stub)
       add_definitions(-DNEED_READV -DNEED_WRITEV -DNEED_GETLOGIN_R)  
     elseif(PICO_BOARD)
       add_definitions(-DNEED_BE64TOH -DNEED_POLL -DNEED_GETLOGIN_R)
-    elseif(ESP_PLATFORM)    
-      if(NOT CMAKE_BUILD_EARLY_EXPANSION)
-        add_definitions(-DHAVE_CONFIG_H)
-      endif()
-      add_definitions(-DNEED_READV -DNEED_WRITEV -DNEED_GETLOGIN_R -DNEED_RANDOM -DNEED_SRANDOM)    
     elseif(CMAKE_SYSTEM_NAME MATCHES dreamcast)
       add_definitions(-DNEED_WRITEV -DNEED_READV -DHAVE_CONFIG_H -DNEED_GETLOGIN_R)             
-    elseif(CMAKE_SYSTEM_NAME STREQUAL Solaris)
+    elseif(CMAKE_SYSTEM_NAME MATCHES "^(SunOS|Solaris)$")
       find_library(SOCKET_LIBRARY socket)
       find_library(NSL_LIBRARY nsl)
       list(APPEND CORE_LIBRARIES ${SOCKET_LIBRARY} ${NSL_LIBRARY})
@@ -320,10 +310,8 @@ endif()
     endif()
 
     # Look for a cryptographically strong source of random bytes for
-    # smb2_random_bytes(). Only probed on the host-like systems: anything we
-    # do not positively identify here simply falls back to the random()
-    # based path, so the console and embedded toolchains are left alone.
-    if(CMAKE_SYSTEM_NAME MATCHES "Linux|Darwin|.*BSD|Solaris|Android|Haiku")
+    # smb2_random_bytes() on hosted targets. Other ports can register a provider.
+    if(APPLE OR SMB2_HOSTED_UNIX OR CMAKE_SYSTEM_NAME STREQUAL "Haiku")
       include(CheckSymbolExists)
       check_symbol_exists(arc4random_buf "stdlib.h" HAVE_ARC4RANDOM_BUF)
       check_symbol_exists(getrandom "sys/random.h" HAVE_GETRANDOM)
@@ -333,7 +321,13 @@ endif()
       if(HAVE_GETRANDOM)
         add_definitions(-DHAVE_SYS_RANDOM_H -DHAVE_GETRANDOM)
       endif()
-      if(EXISTS "/dev/urandom")
+      # Cross builds can override the target device independently of the host.
+      if(NOT DEFINED HAVE_DEV_URANDOM)
+        if(CMAKE_CROSSCOMPILING OR EXISTS "/dev/urandom")
+          set(HAVE_DEV_URANDOM ON)
+        endif()
+      endif()
+      if(HAVE_DEV_URANDOM)
         add_definitions(-DHAVE_DEV_URANDOM)
       endif()
     endif()
@@ -360,8 +354,38 @@ endif()
                                     VERSION ${PROJECT_VERSION}
                                     COMPATIBILITY AnyNewerVersion)
     if(NOT IOP AND NOT BUILD_IRX)
-      configure_file(cmake/libsmb2.pc.cmake
-                  ${CMAKE_CURRENT_BINARY_DIR}/libsmb2.pc @ONLY)
+      set(SMB2_PC_PRIVATE_LIBS "")
+      foreach(dep IN LISTS core_DEPENDS CORE_LIBRARIES)
+        if(IS_ABSOLUTE "${dep}")
+          get_filename_component(pc_dir "${dep}" DIRECTORY)
+          get_filename_component(pc_name "${dep}" NAME)
+          string(REGEX REPLACE "^lib|\\.(dll\\.a|a|lib|dylib|so(\\.[0-9.]+)?)$" "" pc_name "${pc_name}")
+          set(pc_dep "-l${pc_name}")
+          if(NOT pc_dir IN_LIST CMAKE_C_IMPLICIT_LINK_DIRECTORIES)
+            if(CMAKE_SYSROOT)
+              file(RELATIVE_PATH pc_relative "${CMAKE_SYSROOT}" "${pc_dir}")
+              if(NOT pc_relative MATCHES "^\\.\\.")
+                set(pc_dir "/${pc_relative}")
+              endif()
+            endif()
+            string(REPLACE " " "\\ " pc_dir "${pc_dir}")
+            set(pc_dep "-L${pc_dir} ${pc_dep}")
+          endif()
+        elseif(dep MATCHES "^-")
+          set(pc_dep "${dep}")
+        else()
+          string(REGEX REPLACE "\\.lib$" "" pc_name "${dep}")
+          set(pc_dep "-l${pc_name}")
+        endif()
+        set(SMB2_PC_PRIVATE_LIBS "${SMB2_PC_PRIVATE_LIBS} ${pc_dep}")
+      endforeach()
+      string(STRIP "${SMB2_PC_PRIVATE_LIBS}" SMB2_PC_PRIVATE_LIBS)
+      set(prefix "${CMAKE_INSTALL_PREFIX}")
+      set(exec_prefix "${CMAKE_INSTALL_PREFIX}")
+      set(libdir "${INSTALL_LIB_DIR}")
+      set(includedir "${INSTALL_INC_DIR}")
+      set(VERSION "${PROJECT_VERSION}")
+      configure_file(libsmb2.pc.in libsmb2.pc @ONLY)
 
       install(FILES include/smb2/libsmb2.h
                     include/smb2/libsmb2-raw.h
@@ -375,7 +399,7 @@ endif()
                   ${CMAKE_CURRENT_BINARY_DIR}/libsmb2-config-version.cmake
             DESTINATION ${INSTALL_CMAKE_DIR})
 
-      install(FILES ${CMAKE_CURRENT_BINARY_DIR}/libsmb2.pc
+      install(FILES "${CMAKE_CURRENT_BINARY_DIR}/libsmb2.pc"
             DESTINATION ${INSTALL_PKGCONFIG_DIR})
     endif()
   endif() 

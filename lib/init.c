@@ -82,6 +82,47 @@
 
 #include "compat.h"
 
+#ifdef HAVE_OPENSSL
+#include <limits.h>
+#include <openssl/rand.h>
+#endif
+
+#if defined(_WIN32) && !defined(_XBOX) && !defined(_WIN32_WCE)
+#include <bcrypt.h>
+#elif defined(__vita__)
+#include <psp2/kernel/rng.h>
+#elif defined(PS3_PPU_PLATFORM)
+#include <lv2/system.h>
+#elif defined(PS4_PLATFORM)
+/* The packaged OpenOrbis toolchains differ in their high-level headers.
+ * Use the public libSceSysmodule and libSceRandom export signatures. */
+#define SMB2_PS4_RANDOM_MODULE 0x00ba
+extern int32_t sceSysmoduleIsLoaded(int module);
+extern int32_t sceSysmoduleLoadModule(int module);
+extern int32_t sceRandomGetRandomNumber(uint8_t *buf, size_t size);
+#elif defined(__SWITCH__)
+#include <switch/result.h>
+#include <switch/services/csrng.h>
+#elif defined(__3DS__)
+#include <3ds/types.h>
+#include <3ds/synchronization.h>
+#include <3ds/result.h>
+#include <3ds/services/ps.h>
+#elif defined(ESP_PLATFORM)
+#include <esp_idf_version.h>
+#include <sdkconfig.h>
+#if defined(CONFIG_ESP_WIFI_ENABLED) || defined(CONFIG_ESP32_WIFI_ENABLED)
+/* The Wi-Fi RF wake lock was introduced in these SDK maintenance releases. */
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 1, 2) || \
+    (ESP_IDF_VERSION_MAJOR == 5 && ESP_IDF_VERSION_MINOR == 0 && ESP_IDF_VERSION_PATCH >= 6) || \
+    (ESP_IDF_VERSION_MAJOR == 4 && ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(4, 4, 7))
+#define SMB2_ESP_WIFI_RANDOM 1
+#include <esp_random.h>
+#include <esp_wifi.h>
+#endif
+#endif
+#endif
+
 #include "smb2.h"
 #include "libsmb2.h"
 #include "libsmb2-private.h"
@@ -323,92 +364,199 @@ void smb2_destroy_url(struct smb2_url *url)
 }
 
 
-/*
- * Fill buf with len random bytes.
- *
- * Several of the values libsmb2 generates - the NTLMv2 client challenge,
- * the SMB 3.1.1 preauth salt and above all the AES-CCM nonce - are only
- * worth anything if an attacker can not predict them. A repeated or
- * predicted CCM nonce under a given key breaks both the confidentiality
- * and the integrity of the sealed traffic, so use a real CSPRNG where the
- * platform has one.
- *
- * Not all of the platforms libsmb2 supports have one, so every strong
- * source is optional and we always fall back to the random() based
- * sequence rather than failing. Returns 0 when the bytes came from a
- * strong source and -1 when the fallback was used.
- */
+/* Set during application startup, before the first context is used. */
+static smb2_random_provider random_provider;
+
+void
+smb2_set_random_provider(smb2_random_provider provider)
+{
+        random_provider = provider;
+}
+
 int
-smb2_random_bytes(void *buf, size_t len)
+smb2_random_bytes(void *buf, uint32_t len)
 {
         uint8_t *p = buf;
 
-#ifdef HAVE_ARC4RANDOM_BUF
+        if (random_provider) {
+                int err = random_provider(p, len);
+                if (err) {
+                        errno = err;
+                        return -1;
+                }
+                return 0;
+        }
+#if defined(_WIN32) && !defined(_XBOX) && !defined(_WIN32_WCE)
+        if (!BCRYPT_SUCCESS(BCryptGenRandom(NULL, p, len,
+                                            BCRYPT_USE_SYSTEM_PREFERRED_RNG))) {
+                errno = EIO;
+                return -1;
+        }
+        return 0;
+#elif defined(__vita__) || defined(PS3_PPU_PLATFORM) || defined(PS4_PLATFORM)
+#ifdef PS4_PLATFORM
+        if (sceSysmoduleIsLoaded(SMB2_PS4_RANDOM_MODULE) != 0 &&
+            sceSysmoduleLoadModule(SMB2_PS4_RANDOM_MODULE) != 0 &&
+            sceSysmoduleIsLoaded(SMB2_PS4_RANDOM_MODULE) != 0) {
+                errno = EIO;
+                return -1;
+        }
+#endif
+        /* Both the Vita and PS4 services accept at most 64 bytes per call. */
+        while (len) {
+                size_t chunk = MIN(len, 64);
+#ifdef __vita__
+                int failed = sceKernelGetRandomNumber(p, chunk) != 0;
+#elif defined(PS3_PPU_PLATFORM)
+                int failed = sysGetRandomNumber(p, chunk) != 0;
+#else
+                int failed = sceRandomGetRandomNumber(p, chunk) != 0;
+#endif
+                if (failed) {
+                        errno = EIO;
+                        return -1;
+                }
+                p += chunk;
+                len -= chunk;
+        }
+        return 0;
+#elif defined(SMB2_ESP_WIFI_RANDOM)
+        /* Keep RF entropy enabled for the entire hardware RNG read. */
+        if (esp_wifi_force_wakeup_acquire() != ESP_OK) {
+                errno = EAGAIN;
+                return -1;
+        }
+        esp_fill_random(p, len);
+        if (esp_wifi_force_wakeup_release() != ESP_OK) {
+                errno = EIO;
+                return -1;
+        }
+        return 0;
+#elif defined(__amigaos4__)
+        return smb2_amiga_random_bytes(p, len);
+#elif defined(__SWITCH__) || defined(__3DS__)
+        {
+                Result rc;
+#ifdef __SWITCH__
+                rc = csrngInitialize();
+                if (R_SUCCEEDED(rc)) {
+                        rc = csrngGetRandomBytes(p, len);
+                        csrngExit();
+                }
+#else
+                /* libctru increments its reference count before publishing the handle. */
+                static LightLock ps_lock = 1;
+                LightLock_Lock(&ps_lock);
+                rc = psInit();
+                if (R_SUCCEEDED(rc)) {
+                        rc = PS_GenerateRandomBytes(p, len);
+                        psExit();
+                }
+                LightLock_Unlock(&ps_lock);
+#endif
+                if (R_FAILED(rc)) {
+                        errno = EIO;
+                        return -1;
+                }
+                return 0;
+        }
+#elif defined(HAVE_ARC4RANDOM_BUF) && \
+        !(defined(__linux__) && (defined(HAVE_GETRANDOM) || defined(HAVE_DEV_URANDOM)))
         arc4random_buf(p, len);
         return 0;
-#else /* !HAVE_ARC4RANDOM_BUF */
-
+#else
 #ifdef HAVE_GETRANDOM
-        {
-                size_t done = 0;
-
-                while (done < len) {
-                        ssize_t count = getrandom(p + done, len - done, 0);
-
-                        if (count < 0) {
-                                if (errno == EINTR) {
-                                        continue;
-                                }
+        while (len) {
+                /* Fail promptly while the Linux kernel is still seeding. */
+                ssize_t n = getrandom(p, len,
+#ifdef GRND_NONBLOCK
+                                      GRND_NONBLOCK
+#else
+                                      0
+#endif
+                );
+                if (n > 0) {
+                        p += n;
+                        len -= n;
+                } else if (n == 0) {
+                        errno = EIO;
+                        return -1;
+                } else if (errno != EINTR) {
+#ifdef HAVE_DEV_URANDOM
+                        if (errno == ENOSYS || errno == EPERM) {
                                 break;
                         }
-                        done += (size_t)count;
-                }
-                if (done == len) {
-                        return 0;
+#endif
+                        return -1;
                 }
         }
-#endif /* HAVE_GETRANDOM */
-
+        if (!len) {
+                return 0;
+        }
+#endif
 #ifdef HAVE_DEV_URANDOM
         {
                 int fd = open("/dev/urandom", O_RDONLY);
-
-                if (fd != -1) {
-                        size_t done = 0;
-
-                        while (done < len) {
-                                ssize_t count = read(fd, p + done, len - done);
-
-                                if (count <= 0) {
-                                        if (count < 0 && errno == EINTR) {
-                                                continue;
-                                        }
-                                        break;
-                                }
-                                done += (size_t)count;
-                        }
-                        close(fd);
-                        if (done == len) {
-                                return 0;
+                int err = 0;
+                if (fd < 0) {
+                        return -1;
+                }
+                while (len) {
+                        ssize_t n = read(fd, p, len);
+                        if (n > 0) {
+                                p += n;
+                                len -= n;
+                        } else if (n == 0 || errno != EINTR) {
+                                err = n == 0 ? EIO : errno;
+                                break;
                         }
                 }
-        }
-#endif /* HAVE_DEV_URANDOM */
-
-        /*
-         * Either this platform has no strong source or the one it has
-         * failed at runtime. Fall back to the random() sequence seeded in
-         * smb2_init_context().
-         */
-        {
-                size_t i;
-
-                for (i = 0; i < len; i++) {
-                        p[i] = random() & 0xff;
+                close(fd);
+                if (err) {
+                        errno = err;
+                        return -1;
                 }
+                return 0;
         }
+#elif defined(HAVE_OPENSSL)
+        while (len) {
+                int chunk = len > INT_MAX ? INT_MAX : (int)len;
+                if (RAND_bytes(p, chunk) != 1) {
+                        errno = EIO;
+                        return -1;
+                }
+                p += chunk;
+                len -= chunk;
+        }
+        return 0;
+#else
+        errno = ENOSYS;
         return -1;
-#endif /* !HAVE_ARC4RANDOM_BUF */
+#endif
+#endif
+}
+
+/* These ports open an OS device or service for each entropy read. */
+int
+smb2_random_nonce(struct smb2_context *smb2 _U_, void *buf, int use_gcm)
+{
+        const uint32_t len = use_gcm ? 12 : 11;
+
+#ifdef SMB2_BATCH_NONCES
+        if (!random_provider) {
+                if (smb2->nonce_bytes_left < len) {
+                        smb2->nonce_bytes_left = 0;
+                        if (smb2_random_bytes(smb2->nonce_bytes, sizeof(smb2->nonce_bytes))) {
+                                return -1;
+                        }
+                        smb2->nonce_bytes_left = sizeof(smb2->nonce_bytes);
+                }
+                smb2->nonce_bytes_left -= len;
+                memcpy(buf, smb2->nonce_bytes + smb2->nonce_bytes_left, len);
+                return 0;
+        }
+#endif
+        return smb2_random_bytes(buf, len);
 }
 
 struct smb2_context *smb2_init_context(void)
@@ -419,13 +567,9 @@ struct smb2_context *smb2_init_context(void)
 
         smb2 = calloc(1, sizeof(struct smb2_context));
         if (smb2 == NULL) {
+                errno = ENOMEM;
                 return NULL;
         }
-        /* Only seeds the fallback path in smb2_random_bytes(). The context's
-         * address tells contexts apart without a counter that threads
-         * creating contexts at once would race on. */
-        srandom((unsigned)time(NULL) ^ getpid() ^ (unsigned)(uintptr_t)smb2);
-
         ret = getlogin_r(buf, sizeof(buf));
         smb2_set_user(smb2, ret == 0 ? buf : "Guest");
         smb2->fd = SMB2_INVALID_SOCKET;
@@ -437,10 +581,15 @@ struct smb2_context *smb2_init_context(void)
         smb2->version = SMB2_VERSION_ANY;
         smb2->ndr = 1;
 
-        smb2_random_bytes(smb2->client_challenge,
-                          sizeof(smb2->client_challenge));
-        smb2_random_bytes(smb2->salt, sizeof(smb2->salt));
-        smb2_random_bytes(smb2->client_guid, sizeof(smb2->client_guid));
+        if (smb2_random_bytes(smb2->client_challenge,
+                              sizeof(smb2->client_challenge)) ||
+            smb2_random_bytes(smb2->salt, sizeof(smb2->salt)) ||
+            smb2_random_bytes(smb2->client_guid, sizeof(smb2->client_guid))) {
+                int err = errno;
+                smb2_destroy_context(smb2);
+                errno = err;
+                return NULL;
+        }
 
         smb2->session_key = NULL;
 
@@ -530,6 +679,17 @@ void smb2_fail_pdus(struct smb2_context *smb2, uint32_t status)
                                 smb2_free_pdu(smb2, pdu);
                         }
                 }
+        }
+        /*
+         * Free any handles the caller did not close, as documented.
+         * Callbacks above (e.g. a close racing the teardown) already
+         * unlinked theirs.
+         */
+        while (smb2->fhs) {
+                free_smb2fh(smb2, smb2->fhs);
+        }
+        while (smb2->dirs) {
+                free_smb2dir(smb2, smb2->dirs);
         }
         smb2_free_iovector(smb2, &smb2->in);
 }
@@ -1047,7 +1207,7 @@ void smb2_get_libsmb2Version(struct smb2_libversion *smb2_ver)
 {
         smb2_ver->major_version = LIBSMB2_MAJOR_VERSION;
         smb2_ver->minor_version = LIBSMB2_MINOR_VERSION;
-        smb2_ver->patch_version = LIBSMB2_MAJOR_VERSION;
+        smb2_ver->patch_version = LIBSMB2_PATCH_VERSION;
 }
 
 void smb2_set_passthrough(struct smb2_context *smb2,

@@ -30,6 +30,16 @@ AC_ARG_WITH([libkrb5],
                             [Do not link with libkrb5 and use builtin
                              NTLMSSP module for authentication instead.])])
 
+dnl  Native Windows SDKs normally provide Winsock and CNG but no GSSAPI.
+dnl  Honour an explicit --with-libkrb5 and use it by default if installed.
+case $host in
+  *mingw* | *wince*)
+    AS_IF([test -z "$with_libkrb5"], [
+        AC_CHECK_HEADER([gssapi/gssapi.h], [], [with_libkrb5=no])
+    ])
+    ;;
+esac
+
 AS_IF([test "x$with_libkrb5" != "xno"], [
     AC_DEFINE([HAVE_LIBKRB5], [1], [Whether we use gssapi_krb5 or not])
     AC_MSG_NOTICE([Build with gssapi_krb5 support])
@@ -106,32 +116,60 @@ SYS=
 
 case $host in
   *solaris*)
+    LIBSOCKET="-lsocket -lnsl"
     AC_CHECK_LIB([socket], [main], , [AC_MSG_ERROR([Can not find required library])])
     AC_CHECK_LIB([nsl],    [main], , [AC_MSG_ERROR([Can not find required library])])
     ;;
   *mingw32* | *cygwin* | *wince* | *mingwce*)
     LIBSOCKET='-lws2_32'
+    case $host in
+      *mingw32*)
+        AC_DEFINE([NEED_GETLOGIN_R], [1], [Provide getlogin_r on Windows])
+        dnl  The 32-bit import name includes the stdcall argument size.
+        dnl  Compile against the SDK prototype instead of AC_CHECK_LIB's
+        dnl  argument-less declaration.
+        LIBSOCKET="$LIBSOCKET -lbcrypt"
+        smb2_saved_LIBS=$LIBS
+        LIBS="$LIBSOCKET $LIBS"
+        AC_MSG_CHECKING([for Windows CNG BCryptGenRandom])
+        AC_LINK_IFELSE([AC_LANG_PROGRAM([[
+#include <windows.h>
+#include <bcrypt.h>
+        ]], [[
+          UCHAR byte;
+          return BCryptGenRandom(NULL, &byte, sizeof(byte),
+                                 BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+        ]])], [AC_MSG_RESULT([yes])],
+              [AC_MSG_FAILURE([Windows CNG (bcrypt) is required])])
+        LIBS=$smb2_saved_LIBS
+        ;;
+    esac
     SYS=mingw32
     ;;
   *)
     ;;
 esac
 AM_CONDITIONAL([HAVE_WIN32], [test "${SYS}" = "mingw32"])
+case $host in
+  *mingw* | *wince*) build_posix_utils=no ;;
+  *) build_posix_utils=yes ;;
+esac
+AM_CONDITIONAL([BUILD_POSIX_UTILS], [test "$build_posix_utils" = yes])
 dnl  libdcerpc (full DCE/RPC) is a separate project in the libdcerpc/
 dnl  subdirectory with its own configure, version and releases. It is
-dnl  Linux only for now, and can never be built on Windows since its
+dnl  Linux and FreeBSD only for now, and can never be built on Windows since its
 dnl  symbols collide with Microsoft RPC. When enabled, it is configured
 dnl  against this uninstalled libsmb2.
 AC_ARG_ENABLE([libdcerpc],
               [AS_HELP_STRING([--disable-libdcerpc],
-                              [Do not build libdcerpc (Linux only)])])
+                              [Do not build libdcerpc (Linux and FreeBSD only)])])
 
 case $host in
-  *linux*)
+  *linux*|*freebsd*)
     ;;
   *)
     AS_IF([test "x$enable_libdcerpc" = "xyes"], [
-        AC_MSG_ERROR([libdcerpc is only supported on Linux])
+        AC_MSG_ERROR([libdcerpc is only supported on Linux and FreeBSD])
     ])
     enable_libdcerpc=no
     ;;
@@ -224,10 +262,12 @@ AS_IF([test "x$with_openssl" = "xyes"], [
 ], [
     AC_MSG_NOTICE([Build WITHOUT OpenSSL])
 ])
+AC_SUBST([SMB2_PC_PRIVATE_LIBS], ["$MAYBE_LIBKRB5 $MAYBE_LIBQUIC $MAYBE_LIBRDMACM $MAYBE_LIBCRYPTO $LIBSOCKET"])
 AC_SUBST([MAYBE_LIBCRYPTO])
 AC_SUBST([LIBSOCKET])
 
-AC_CHECK_LIB([dl], [dlsym], [], [AC_MSG_ERROR([dlsym not found, libdl is required])])
+dnl  Some of the Unix test helpers use dlsym. The core has no libdl dependency.
+AC_SEARCH_LIBS([dlsym], [dl])
 
 dnl  CommonCrypto.framework is not always reachable on Apple platforms
 dnl  (e.g. a toolchain that doesn't see Apple's framework headers at
@@ -300,7 +340,7 @@ dnl  Check for a cryptographically strong source of random bytes.
 dnl  The NTLMv2 client challenge, the SMB 3.1.1 preauth salt and the
 dnl  AES-CCM nonce all need to be unpredictable. Not every platform we
 dnl  build for has such a source, so all of these are optional and
-dnl  smb2_random_bytes() falls back to random() when none is present.
+dnl  applications on other ports can register a cryptographic random provider.
 AC_CHECK_HEADERS([sys/random.h])
 AC_CHECK_FUNCS([arc4random_buf getrandom])
 

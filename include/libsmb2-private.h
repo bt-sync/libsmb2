@@ -229,6 +229,11 @@ struct smb2_context {
         const char *domain;
         const char *workstation;
         char client_challenge[8];
+#if defined(__amigaos4__) || defined(__SWITCH__) || defined(__3DS__)
+#define SMB2_BATCH_NONCES 1
+        uint8_t nonce_bytes[12 * 16];
+        size_t nonce_bytes_left;
+#endif
 
         void *opaque;
 
@@ -297,6 +302,21 @@ struct smb2_context {
         struct smb2_pdu *outqueue;
         struct smb2_pdu *waitqueue;
 
+        /* Set while the encryption-abort path in smb2_queue_pdu() fires
+         * the aborted chain's callbacks. A callback that queues another
+         * command must not re-enter that path: the new chain is not
+         * fired, and queue_rejected is set so the caller can free its
+         * state and return an error instead of promising a callback. */
+        int in_queue_abort;
+        int queue_rejected;
+
+        /*
+         * Handles the caller has not closed yet; swept by
+         * smb2_destroy_context().
+         */
+        struct smb2fh *fhs;
+        struct smb2dir *dirs;
+
         /*
          * For receiving PDUs
          */
@@ -309,6 +329,7 @@ struct smb2_context {
         struct smb2_header hdr;
         /* Offset into smb2->in where the payload for the current PDU starts */
         size_t payload_offset;
+        size_t header_iov; /* first vector of the current compound member */
 
         /* Pointer to the current PDU that we are receiving the reply for.
          * Only valid once the full smb2 header has been received.
@@ -442,6 +463,8 @@ struct smb2_pdu {
          * instead of the generic SMB2 error format.
          */
         uint32_t ctl_code;
+        /* this error reply uses the IOCTL reply format */
+        int ioctl_reply_format;
 
         /* For encrypted PDUs */
         uint8_t seal:1;
@@ -472,6 +495,12 @@ struct smb2dir {
         struct smb2_dirent_internal *entries;
         struct smb2_dirent_internal *current_entry;
         int index;
+
+        /* All open smb2dir are tracked on their context, so
+         * smb2_destroy_context() can free the ones the caller did not
+         * close, as its contract promises. Doubly linked: opendir
+         * cancellation frees the dir without a context to look it up. */
+        struct smb2dir *next, **prev;
 };
 
 
@@ -579,13 +608,9 @@ struct smb2_pdu *smb2_find_pdu(struct smb2_context *smb2, uint64_t message_id);
 void smb2_add_active_context(struct smb2_context *smb2);
 void smb2_free_iovector(struct smb2_context *smb2, struct smb2_io_vectors *v);
 
-/*
- * Fill buf with len random bytes, using the strongest source this platform
- * offers. Always fills the buffer. Returns 0 if the bytes came from a
- * cryptographically strong source and -1 if it had to fall back to
- * random(), for callers that want to know.
- */
-int smb2_random_bytes(void *buf, size_t len);
+/* Fill the entire buffer from a cryptographic source or return -1 with errno set. */
+int smb2_random_bytes(void *buf, uint32_t len);
+int smb2_random_nonce(struct smb2_context *smb2, void *buf, int use_gcm);
 
 void smb2_oplock_break_notify(struct smb2_context *smb2, int status, void *command_data, void *cb_data);
 
@@ -727,7 +752,7 @@ int smb2_process_ioctl_request_fixed(struct smb2_context *smb2,
                              struct smb2_pdu *pdu);
 int smb2_process_ioctl_request_variable(struct smb2_context *smb2,
                                 struct smb2_pdu *pdu);
-int smb2_ioctl_status_uses_reply_format(uint32_t ctl_code, uint32_t status);
+int smb2_ioctl_errors_may_use_reply_format(uint32_t ctl_code);
 
 int smb2_decode_file_basic_info(struct smb2_context *smb2,
                                 void *memctx,
@@ -884,6 +909,12 @@ struct connect_data;                                           /* defined in lib
 void free_c_data(struct smb2_context*, struct connect_data*);  /* defined in libsmb2.c */
 
 int smb2_write_to_socket(struct smb2_context *smb2);
+
+/* Free a handle/dir and unlink it from its context's sweep list.
+ * smb2 may be NULL (cancellation paths unlink through the embedded
+ * back-pointers). Defined in libsmb2.c. */
+void free_smb2fh(struct smb2_context *smb2, struct smb2fh *fh);
+void free_smb2dir(struct smb2_context *smb2, struct smb2dir *dir);
         
 #ifdef __cplusplus
 }
