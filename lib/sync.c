@@ -114,8 +114,13 @@ static int wait_for_reply(struct smb2_context *smb2,
 		pfd.events = smb2_which_events(smb2);
 
 		if (poll(&pfd, 1, 1000) < 0) {
-			smb2_set_error(smb2, "Poll failed");
-			return -1;
+			if (errno != EINTR) {
+				smb2_set_error(smb2, "Poll failed");
+				return -1;
+			}
+			/* Interrupted by a signal: carry on, the
+			 * timeouts are still checked below. */
+			pfd.revents = 0;
 		}
                 if (smb2->timeout) {
                         smb2_timeout_pdus(smb2);
@@ -226,9 +231,6 @@ static void sync_opendir_cb(struct smb2_context *smb2, int status,
 {
         struct sync_cb_data *cb_data = private_data;
 
-        if (status == SMB2_STATUS_SHUTDOWN) {
-                return;
-        }
         if (status) {
                 cb_data->status = status;
         }
@@ -323,17 +325,6 @@ static void sync_close_cb(struct smb2_context *smb2, int status,
 {
         struct sync_cb_data *cb_data = private_data;
 
-        if (status == SMB2_STATUS_SHUTDOWN) {
-                if (cb_data->status == SMB2_STATUS_CANCELLED) {
-                        free(cb_data);
-                } else {
-                        /* The waiter still owns this state. Wake it so it
-                         * can release the state even if service fails. */
-                        cb_data->status = SMB2_STATUS_SHUTDOWN;
-                        cb_data->is_finished = 1;
-                }
-                return;
-        }
         if (cb_data->status == SMB2_STATUS_CANCELLED) {
                 free(cb_data);
                 return;
@@ -370,7 +361,7 @@ int smb2_close(struct smb2_context *smb2, struct smb2fh *fh)
                 return rc;
 	}
 
-        rc = cb_data->status == SMB2_STATUS_SHUTDOWN ? -EIO : cb_data->status;
+        rc = cb_data->status;
  out:
         free(cb_data);
 
@@ -654,31 +645,42 @@ int smb2_mkdir(struct smb2_context *smb2, const char *path)
 	return rc;
 }
 
+/*
+ * The reply can still arrive after wait_for_reply() fails, so the result
+ * lives next to cb_data. cb must be first: sync_generic_status_cb() frees it.
+ */
+struct sync_stat_cb_data {
+        struct sync_cb_data cb;
+        struct smb2_stat_64 st;
+};
+
 int smb2_fstat(struct smb2_context *smb2, struct smb2fh *fh,
                struct smb2_stat_64 *st)
 {
-        struct sync_cb_data *cb_data;
+        struct sync_stat_cb_data *cb_data;
         int rc = 0;
 
-        cb_data = calloc(1, sizeof(struct sync_cb_data));
+        cb_data = calloc(1, sizeof(struct sync_stat_cb_data));
         if (cb_data == NULL) {
                 smb2_set_error(smb2, "Failed to allocate sync_cb_data");
                 return -ENOMEM;
         }
+        cb_data->st = *st;
 
-	rc = smb2_fstat_async(smb2, fh, st,
-                              sync_generic_status_cb, cb_data);
+	rc = smb2_fstat_async(smb2, fh, &cb_data->st,
+                              sync_generic_status_cb, &cb_data->cb);
         if (rc < 0) {
                 goto out;
 	}
 
-	rc = wait_for_reply(smb2, cb_data);
-        if (rc < 0) {
-                cb_data->status = SMB2_STATUS_CANCELLED;
+	rc = wait_for_reply(smb2, &cb_data->cb);
+        if (rc < 0 && !cb_data->cb.is_finished) {
+                cb_data->cb.status = SMB2_STATUS_CANCELLED;
                 return rc;
 	}
 
-        rc = cb_data->status;
+        rc = cb_data->cb.status;
+        *st = cb_data->st;
  out:
         free(cb_data);
 
@@ -688,28 +690,30 @@ int smb2_fstat(struct smb2_context *smb2, struct smb2fh *fh,
 int smb2_stat(struct smb2_context *smb2, const char *path,
               struct smb2_stat_64 *st)
 {
-        struct sync_cb_data *cb_data;
+        struct sync_stat_cb_data *cb_data;
         int rc = 0;
 
-        cb_data = calloc(1, sizeof(struct sync_cb_data));
+        cb_data = calloc(1, sizeof(struct sync_stat_cb_data));
         if (cb_data == NULL) {
                 smb2_set_error(smb2, "Failed to allocate sync_cb_data");
                 return -ENOMEM;
         }
+        cb_data->st = *st;
 
-	rc = smb2_stat_async(smb2, path, st,
-                             sync_generic_status_cb, cb_data);
+	rc = smb2_stat_async(smb2, path, &cb_data->st,
+                             sync_generic_status_cb, &cb_data->cb);
         if (rc < 0) {
                 goto out;
 	}
 
-	rc = wait_for_reply(smb2, cb_data);
-        if (rc < 0) {
-                cb_data->status = SMB2_STATUS_CANCELLED;
+	rc = wait_for_reply(smb2, &cb_data->cb);
+        if (rc < 0 && !cb_data->cb.is_finished) {
+                cb_data->cb.status = SMB2_STATUS_CANCELLED;
                 return rc;
 	}
 
-        rc = cb_data->status;
+        rc = cb_data->cb.status;
+        *st = cb_data->st;
  out:
         free(cb_data);
 
@@ -809,31 +813,38 @@ int smb2_link(struct smb2_context *smb2, const char *oldpath,
 	return rc;
 }
 
+struct sync_statvfs_cb_data {
+        struct sync_cb_data cb;
+        struct smb2_statvfs st;
+};
+
 int smb2_statvfs(struct smb2_context *smb2, const char *path,
                  struct smb2_statvfs *st)
 {
-        struct sync_cb_data *cb_data;
+        struct sync_statvfs_cb_data *cb_data;
         int rc = 0;
 
-        cb_data = calloc(1, sizeof(struct sync_cb_data));
+        cb_data = calloc(1, sizeof(struct sync_statvfs_cb_data));
         if (cb_data == NULL) {
                 smb2_set_error(smb2, "Failed to allocate sync_cb_data");
                 return -ENOMEM;
         }
+        cb_data->st = *st;
 
-	rc = smb2_statvfs_async(smb2, path, st,
-                                sync_generic_status_cb, cb_data);
+	rc = smb2_statvfs_async(smb2, path, &cb_data->st,
+                                sync_generic_status_cb, &cb_data->cb);
         if (rc < 0) {
                 goto out;
 	}
 
-	rc = wait_for_reply(smb2, cb_data);
-        if (rc < 0) {
-                cb_data->status = SMB2_STATUS_CANCELLED;
+	rc = wait_for_reply(smb2, &cb_data->cb);
+        if (rc < 0 && !cb_data->cb.is_finished) {
+                cb_data->cb.status = SMB2_STATUS_CANCELLED;
                 return rc;
 	}
 
-        rc = cb_data->status;
+        rc = cb_data->cb.status;
+        *st = cb_data->st;
  out:
         free(cb_data);
 

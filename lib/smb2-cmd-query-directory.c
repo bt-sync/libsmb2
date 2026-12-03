@@ -188,7 +188,7 @@ smb2_cmd_query_directory_async(struct smb2_context *smb2,
         }
 
         /* Adjust credit charge for large payloads */
-        if (smb2->supports_multi_credit) {
+        if (smb2->supports_multi_credit && req->output_buffer_length > 0) {
                 pdu->header.credit_charge =
                         (req->output_buffer_length - 1) / 65536 + 1; /* 3.1.5.2 of [MS-SMB2] */
         }
@@ -257,7 +257,9 @@ smb2_encode_query_directory_reply(struct smb2_context *smb2,
                         rep->output_buffer_length = 0;
                         in_offset = 0;
                         in_remain = fslen;
-                        do {
+                        /* in_remain is signed; sizeof() is size_t, so
+                         * compare against a signed stride. */
+                        while (in_remain >= (int)sizeof(struct smb2_fileidbothdirectoryinformation)) {
                                 fs = (struct smb2_fileidbothdirectoryinformation*)(void *)(rep->output_buffer + in_offset);
                                 fname_len = 0;
                                 if (fs->name && fs->name[0]) {
@@ -274,7 +276,6 @@ smb2_encode_query_directory_reply(struct smb2_context *smb2,
                                 in_offset += PAD_TO_64BIT(sizeof(struct smb2_fileidbothdirectoryinformation));
                                 in_remain -= PAD_TO_64BIT(sizeof(struct smb2_fileidbothdirectoryinformation));
                         }
-                        while (in_remain >= sizeof(struct smb2_fileidbothdirectoryinformation));
                 }
         }
 
@@ -314,7 +315,7 @@ smb2_encode_query_directory_reply(struct smb2_context *smb2,
         }
         else {
 
-                do {
+                while (in_remain >= (int)sizeof(struct smb2_fileidbothdirectoryinformation)) {
                         fs = (struct smb2_fileidbothdirectoryinformation*)(void *)(rep->output_buffer + in_offset);
                         fname_len = 0;
                         name = NULL;
@@ -382,7 +383,6 @@ smb2_encode_query_directory_reply(struct smb2_context *smb2,
 
                         offset += fs_size;
                 }
-                while (in_remain >= sizeof(struct smb2_fileidbothdirectoryinformation));
         }
         return 0;
 }
@@ -458,7 +458,7 @@ smb2_process_query_directory_fixed(struct smb2_context *smb2,
         }
 
         if (rep->output_buffer_offset < SMB2_HEADER_SIZE +
-            (SMB2_QUERY_INFO_REPLY_SIZE & 0xfffe)) {
+            (SMB2_QUERY_DIRECTORY_REPLY_SIZE & 0xfffe)) {
                 smb2_set_error(smb2, "Output buffer overlaps with "
                                "Query Dir reply header");
                 pdu->payload = NULL;

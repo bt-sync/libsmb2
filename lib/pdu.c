@@ -545,11 +545,7 @@ smb2_decode_header(struct smb2_context *smb2, struct smb2_iovec *iov,
         static char smb1sign[4] = {0xFF, 'S', 'M', 'B'};
         static char smb2sign[4] = {0xFE, 'S', 'M', 'B'};
 
-        if (iov->len < SMB2_HEADER_SIZE) {
-                smb2_set_error(smb2, "io vector for header is too small");
-                return -1;
-        }
-        if (!memcmp(iov->buf, smb1sign, 4)) {
+        if (iov->len >= 5 && !memcmp(iov->buf, smb1sign, 4)) {
                 /* an SMBv1 request. if it is a negotiate request
                  * allow it through, else ingore */
                 if (iov->buf[4] == SMB1_NEGOTIATE) {
@@ -559,6 +555,10 @@ smb2_decode_header(struct smb2_context *smb2, struct smb2_iovec *iov,
                         return 0;
                 }
                 smb2_set_error(smb2, "not handling SMBv1 request");
+                return -1;
+        }
+        if (iov->len < SMB2_HEADER_SIZE) {
+                smb2_set_error(smb2, "io vector for header is too small");
                 return -1;
         }
         if (memcmp(iov->buf, smb2sign, 4)) {
@@ -710,6 +710,11 @@ smb2_queue_pdu(struct smb2_context *smb2, struct smb2_pdu *pdu)
         struct smb2_pdu *p;
         uint64_t prev_compound_mid = 0;
 
+        /* Report only this call. The caller reads queue_rejected before
+         * it returns, so the next call may clear it. The outer abort
+         * clears it again after its own callbacks, which did run. */
+        smb2->queue_rejected = 0;
+
         /* Update all the PDU headers in this chain */
         for (p = pdu; p; p = p->next_compound) {
                 if (smb2_is_server(smb2)) {
@@ -764,7 +769,43 @@ smb2_queue_pdu(struct smb2_context *smb2, struct smb2_pdu *pdu)
         }
 
         if (smb3_encrypt_pdu(smb2, pdu) < 0) {
-                smb2_free_pdu(smb2, pdu);
+                /*
+                 * The whole chain is about to be freed without ever being
+                 * sent. Fire every member's callback first, the way
+                 * smb2_destroy_context() does, so shared compound callback
+                 * state sees each holder go away — otherwise the state never
+                 * completes and the user callback is lost.
+                 */
+                if (smb2->in_queue_abort) {
+                        /*
+                         * A callback fired by the outer abort synchronously
+                         * queued this. Firing it now would recurse without
+                         * bound, so leave the chain unfired. The caller
+                         * still owns a caller_frees pdu and must not wait
+                         * for a callback.
+                         */
+                        smb2->queue_rejected = 1;
+                        smb2_set_error(smb2, "Cannot queue a command while "
+                                       "another one is being aborted.");
+                        if (!pdu->caller_frees_pdu) {
+                                smb2_free_pdu(smb2, pdu);
+                        }
+                        return;
+                }
+                smb2->in_queue_abort = 1;
+                for (p = pdu; p; p = p->next_compound) {
+                        if (p->cb) {
+                                p->cb(smb2, SMB2_STATUS_SHUTDOWN,
+                                      NULL, p->cb_data);
+                        }
+                }
+                smb2->in_queue_abort = 0;
+                /* Nested queues set this. This call did fire its own
+                 * callbacks, so its caller must not treat it as rejected. */
+                smb2->queue_rejected = 0;
+                if (!pdu->caller_frees_pdu) {
+                        smb2_free_pdu(smb2, pdu);
+                }
                 smb2_close_context(smb2);
                 return;
         }
@@ -883,9 +924,7 @@ smb2_find_pdu(struct smb2_context *smb2,
 static int
 smb2_is_error_response(struct smb2_context *smb2,
                        struct smb2_pdu *pdu) {
-        if (pdu->header.command == SMB2_IOCTL &&
-            smb2_ioctl_status_uses_reply_format(pdu->ctl_code,
-                                                smb2->hdr.status)) {
+        if (pdu->header.command == SMB2_IOCTL && pdu->ioctl_reply_format) {
                 return 0;
         }
         if ((smb2->hdr.status & SMB2_STATUS_SEVERITY_MASK) ==
@@ -1245,9 +1284,23 @@ void smb2_timeout_pdus(struct smb2_context *smb2)
         while (pdu) {
                 next = pdu->next;
                 if (pdu->timeout && pdu->timeout < t) {
+                        struct smb2_pdu *p;
+
                         SMB2_LIST_REMOVE(&smb2->outqueue, pdu);
-                        pdu->cb(smb2, SMB2_STATUS_IO_TIMEOUT, NULL,
-                                pdu->cb_data);
+                        /*
+                         * An unsent compound is still chained: like
+                         * smb2_destroy_context(), fire every member's
+                         * callback so shared compound callback state sees
+                         * each holder go away, then free the whole chain
+                         * once. Firing only the head would strand the
+                         * siblings' references.
+                         */
+                        for (p = pdu; p; p = p->next_compound) {
+                                if (p->cb) {
+                                        p->cb(smb2, SMB2_STATUS_IO_TIMEOUT,
+                                              NULL, p->cb_data);
+                                }
+                        }
                         if (!pdu->caller_frees_pdu) {
                                 smb2_free_pdu(smb2, pdu);
                         }
@@ -1255,13 +1308,20 @@ void smb2_timeout_pdus(struct smb2_context *smb2)
                 pdu = next;
         }
 
+        /*
+         * Waitqueue entries are always individual PDUs: the write path
+         * clears next_compound as it moves each chain member onto the
+         * waitqueue.
+         */
         pdu = smb2->waitqueue;
         while (pdu) {
                 next = pdu->next;
                 if (pdu->timeout && pdu->timeout < t) {
                         SMB2_LIST_REMOVE(&smb2->waitqueue, pdu);
-                        pdu->cb(smb2, SMB2_STATUS_IO_TIMEOUT, NULL,
-                                pdu->cb_data);
+                        if (pdu->cb) {
+                                pdu->cb(smb2, SMB2_STATUS_IO_TIMEOUT, NULL,
+                                        pdu->cb_data);
+                        }
                         if (!pdu->caller_frees_pdu) {
                                 smb2_free_pdu(smb2, pdu);
                         }

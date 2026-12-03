@@ -66,6 +66,14 @@ typedef void (*smb2_client_connection)(struct smb2_context *smb2, void *cb_data)
  */
 struct smb2_oplock_or_lease_break_reply;
 
+/*
+ * An smb2_oplock_or_lease_break_cb callback can store this in
+ * *new_lease_state to stop libsmb2 acknowledging a lease break itself.
+ * The app must then send the acknowledgement explicitly with
+ * smb2_cmd_lease_break_async().
+ */
+#define SMB2_LEASE_STATE_NO_AUTO_ACK 0xFFFFFFFFu
+
 typedef void (*smb2_oplock_or_lease_break_cb)(struct smb2_context *smb2,
            int status,
            struct smb2_oplock_or_lease_break_reply *rep,
@@ -130,19 +138,19 @@ struct smb2dirent {
         struct smb2_stat_64 st;
 };
 
-#if defined(_WINDOWS)
+#if defined(_WINDOWS) || defined(__MINGW32__)
 #ifdef __USE_WINSOCK__
 #include <winsock.h>
 #else
-#include <ws2tcpip.h>
 #include <winsock2.h>
+#include <ws2tcpip.h>
 #endif
 #elif defined(_XBOX)
 #include <xtl.h>
 #include <winsockx.h>
 #endif
 
-#if defined(_WINDOWS) || defined(_XBOX)
+#if defined(_WINDOWS) || defined(__MINGW32__) || defined(_XBOX)
 typedef SOCKET t_socket;
 #else
 #ifndef T_SOCKET_DEFINED
@@ -166,9 +174,21 @@ typedef int t_socket;
 #endif
 
 /*
+ * Supply a process-wide cryptographic random source for ports without a
+ * native one. The provider fills the entire buffer and returns 0 on success,
+ * or a positive errno value on failure (EAGAIN if entropy is not ready).
+ * Register it during single-threaded startup, before using libsmb2.
+ * The provider must support concurrent calls if the application uses threads.
+ * NULL selects the built-in system source.
+ */
+typedef int (*smb2_random_provider)(void *buf, size_t len);
+void smb2_set_random_provider(smb2_random_provider provider);
+
+/*
  * Create an SMB2 context.
  * Function returns
- *  NULL  : Failed to create a context.
+ *  NULL  : Failed to create a context; errno indicates the cause, including
+ *          EAGAIN if the random source is still seeding.
  *  *smb2 : A pointer to an smb2 context.
  */
 struct smb2_context *smb2_init_context(void);
@@ -300,6 +320,52 @@ int smb2_service(struct smb2_context *smb2, int revents);
 int smb2_service_fd(struct smb2_context *smb2, t_socket fd, int revents);
 
 /*
+ * I/O COMPLETION PORTS (Windows)
+ * ==============================
+ * Instead of being polled for readiness, the context can run its socket
+ * with overlapped I/O on an I/O completion port of the caller. libsmb2
+ * then never needs to be told that a socket is readable or writable, the
+ * caller only hands it the completions.
+ *
+ * smb2_iocp_attach() must be called before smb2_connect_async() or
+ * smb2_connect_share_async(). Every socket of the context is associated
+ * with iocp (a HANDLE) using key as the completion key; the caller uses
+ * the key to recognise libsmb2's completions among its own.
+ * Do not use smb2_get_fd(), smb2_which_events() or
+ * smb2_fd_event_callbacks() with an attached context.
+ *
+ * Returns 0, or -1 if the context is already connecting or connected, or
+ * if libsmb2 was built without IOCP support.
+ */
+int smb2_iocp_attach(struct smb2_context *smb2, void *iocp, uintptr_t key);
+
+/*
+ * Hand libsmb2 a completion dequeued from the port with its key:
+ * the OVERLAPPED pointer, the number of bytes transferred, and the error
+ * (0 on success, else the GetLastError() value of a failed dequeue).
+ *
+ * *smb2 is set to the context the completion belongs to, or to NULL if
+ * that context has already been destroyed: operations still in flight
+ * when a socket is closed complete afterwards, and are only released.
+ * Keep dequeuing and handing over completions for a while after
+ * destroying a context, or memory is leaked.
+ *
+ * All calls for one context, including this one with its completions,
+ * must not run concurrently. Completions with *smb2 set to NULL may be
+ * handed over from any thread.
+ *
+ * Call smb2_service() periodically as well if smb2_set_timeout() is used,
+ * it is what expires the timed out commands.
+ *
+ * Returns:
+ *  0 : Success
+ * <0 : Unrecoverable failure of *smb2. At this point the context can no
+ *      longer be used and must be freed by calling smb2_destroy_context().
+ */
+int smb2_iocp_complete(void *overlapped, unsigned long bytes,
+                       unsigned long error, struct smb2_context **smb2);
+
+/*
  * Set the timeout in seconds after which a command will be aborted with
  * SMB2_STATUS_IO_TIMEOUT.
  * If you use timeouts with the async API you must make sure to call
@@ -353,7 +419,7 @@ void smb2_set_version(struct smb2_context *smb2,
 /*
  * Sets which version libsmb2 uses.
 */
-#define LIBSMB2_MAJOR_VERSION 4
+#define LIBSMB2_MAJOR_VERSION 7
 #define LIBSMB2_MINOR_VERSION 0
 #define LIBSMB2_PATCH_VERSION 0
 
@@ -428,6 +494,7 @@ enum smb2_sec {
         SMB2_SEC_UNDEFINED = 0,
         SMB2_SEC_NTLMSSP,
         SMB2_SEC_KRB5,
+        SMB2_SEC_IAKERB,
 };
 
 /*
@@ -435,6 +502,13 @@ enum smb2_sec {
  * SMB2_SEC_UNDEFINED (use KRB if available or NTLM if not)
  * SMB2_SEC_NTLMSSP
  * SMB2_SEC_KRB5
+ * SMB2_SEC_IAKERB
+ *     IAKerb (Initial and Pass-Through Authentication Using Kerberos).
+ *     The client builds the Kerberos exchange locally and the SMB server
+ *     proxies it to a KDC the client cannot reach. The domain is the
+ *     Kerberos realm. The password is required, as for sec=krb5cc.
+ *     URL query: sec=iakerb
+ *     smb2_set_authentication(SMB2_SEC_IAKERB) selects the same path.
  */
 void smb2_set_authentication(struct smb2_context *smb2, int val);
 
@@ -449,6 +523,13 @@ void smb2_set_user(struct smb2_context *smb2, const char *user);
  * returns NULL if none
  */
 const char *smb2_get_user(struct smb2_context *smb2);
+
+/*
+ * Server: the local account a Kerberos client's principal maps to, as
+ * krb5's auth_to_local rules and localauth plugins (sssd, winbind) say.
+ * returns NULL for NTLMSSP sessions or when the principal has no mapping.
+ */
+const char *smb2_get_local_user(struct smb2_context *smb2);
 
 /*
  * Set the password that we will try to authenticate as.
@@ -532,6 +613,24 @@ void *smb2_get_opaque(struct smb2_context *smb2);
  * or -1 if not (no handle or no context, or not applicable)
  */
 int smb2_delegate_credentials(struct smb2_context *in, struct smb2_context *out);
+
+/*
+ * Windows, built with SSPI: authenticate with cred, a CredHandle * from
+ * AcquireCredentialsHandle() for the Negotiate or Kerberos package, for
+ * instance one for the logon session of an S4U logon (LsaLogonUser() with
+ * KERB_S4U_LOGON). It selects SMB2_SEC_KRB5 if no mechanism was set.
+ *
+ * The handle is copied, not owned: it must stay valid until the connect
+ * callback has been called, and the caller frees it. One handle can serve
+ * any number of contexts.
+ *
+ * Without it, SMB2_SEC_KRB5 on windows (the default when the server offers
+ * Kerberos) uses the user, domain and password if a password is set, else
+ * the credentials of the logon session of the calling thread.
+ *
+ * Returns 0, or -1 if built without SSPI support.
+ */
+int smb2_set_sspi_cred(struct smb2_context *smb2, const void *cred);
 
 /*
  * Sets the client_guid for this context.
@@ -848,6 +947,8 @@ void smb2_seekdir(struct smb2_context *smb2, struct smb2dir *smb2dir,
  * OPEN
  */
 struct smb2fh;
+/* Open a directory handle, including on hosts without O_DIRECTORY. */
+#define SMB2_O_DIRECTORY 0x10000000
 /*
  * Async open()
  *
@@ -867,6 +968,7 @@ struct smb2fh;
  * O_SYNC
  * O_CREAT
  * O_EXCL
+ * SMB2_O_DIRECTORY (native O_DIRECTORY is also accepted when available)
  *
  * When the callback is invoked, status indicates the result:
  *      0 : Success.
@@ -990,6 +1092,10 @@ struct smb2_write_cb_data {
  *
  * Command_data is struct smb2_read_cb_data, which holds the arguments
  * that were given to smb2_pread_async.
+ * count is the length actually requested from the server, which can be
+ * less than the count passed in: it is cut to the negotiated maximum and
+ * to the credits available. Only a reply shorter than this count means
+ * end of file.
  * This structure is automatically freed.
  */
 int smb2_pread_async(struct smb2_context *smb2, struct smb2fh *fh,
@@ -1055,6 +1161,10 @@ int smb2_pwrite(struct smb2_context *smb2, struct smb2fh *fh,
  * Command_data is struct smb2_read_cb_data, which holds the arguments
  * that were given to smb2_read_async. offset denotes the offset in the file
  * at which the read took place.
+ * count is the length actually requested from the server, which can be
+ * less than the count passed in: it is cut to the negotiated maximum and
+ * to the credits available. Only a reply shorter than this count means
+ * end of file.
  * This structure is automatically freed.
  */
 int smb2_read_async(struct smb2_context *smb2, struct smb2fh *fh,
@@ -1101,7 +1211,7 @@ int smb2_write(struct smb2_context *smb2, struct smb2fh *fh,
  * Sync lseek()
  */
 /*
- * smb2_seek() SEEK_SET and SEEK_CUR are fully supported.
+ * SEEK_SET and SEEK_CUR are fully supported. On error the position is unchanged.
  * SEEK_END only returns the end-of-file from the original open.
  * (it will not call fstat to discover the current file size and will not block)
  */
@@ -1694,6 +1804,15 @@ struct smb2_server {
          * instead of having to sleep and hope.
          */
         volatile int listener_ready;
+        /*
+         * SMB2 over QUIC instead of TCP, when built with libquic: listen
+         * on UDP port "port", 443 if 0. quic_cert_file is the PEM
+         * certificate chain the server presents, quic_key_file its PEM
+         * private key.
+         */
+        int quic;
+        char quic_cert_file[256];
+        char quic_key_file[256];
 };
 
 int smb2_bind_and_listen(const uint16_t port, const int max_connections, int *out_fd);
