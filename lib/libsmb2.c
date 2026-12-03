@@ -2221,7 +2221,6 @@ smb2_pread_async(struct smb2_context *smb2, struct smb2fh *fh,
         rd->cb_data = cb_data;
         rd->read_cb_data.fh = fh;
         rd->read_cb_data.buf = buf;
-        rd->read_cb_data.count = count;
         rd->read_cb_data.offset = offset;
 
         if (count > 0) {
@@ -2252,6 +2251,7 @@ smb2_pread_async(struct smb2_context *smb2, struct smb2fh *fh,
                 }
                 needed_credits = (count - 1) / 65536 + 1;
         }
+        rd->read_cb_data.count = count;
 
         memset(&req, 0, sizeof(struct smb2_read_request));
         req.flags = 0;

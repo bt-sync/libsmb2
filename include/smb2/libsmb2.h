@@ -1092,6 +1092,10 @@ struct smb2_write_cb_data {
  *
  * Command_data is struct smb2_read_cb_data, which holds the arguments
  * that were given to smb2_pread_async.
+ * count is the length actually requested from the server, which can be
+ * less than the count passed in: it is cut to the negotiated maximum and
+ * to the credits available. Only a reply shorter than this count means
+ * end of file.
  * This structure is automatically freed.
  */
 int smb2_pread_async(struct smb2_context *smb2, struct smb2fh *fh,
@@ -1157,6 +1161,10 @@ int smb2_pwrite(struct smb2_context *smb2, struct smb2fh *fh,
  * Command_data is struct smb2_read_cb_data, which holds the arguments
  * that were given to smb2_read_async. offset denotes the offset in the file
  * at which the read took place.
+ * count is the length actually requested from the server, which can be
+ * less than the count passed in: it is cut to the negotiated maximum and
+ * to the credits available. Only a reply shorter than this count means
+ * end of file.
  * This structure is automatically freed.
  */
 int smb2_read_async(struct smb2_context *smb2, struct smb2fh *fh,
