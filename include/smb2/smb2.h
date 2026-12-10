@@ -373,6 +373,14 @@ struct smb2fh;
 smb2_file_id *smb2_get_file_id(struct smb2fh *fh);
 
 /*
+ * File attributes and end of file the server reported in the reply to the
+ * create that opened fh. They are not updated by later operations on fh.
+ * Handles made by smb2_fh_from_file_id() report 0 for both.
+ */
+uint32_t smb2_get_open_file_attributes(struct smb2fh *fh);
+int64_t smb2_get_open_end_of_file(struct smb2fh *fh);
+
+/*
  * This creates a new smb2fh based on fileid.
  * Free it with smb2_close_async()
  */

@@ -180,6 +180,7 @@ struct smb2fh {
         smb2_file_id file_id;
         int64_t offset;
         int64_t end_of_file;
+        uint32_t file_attributes;
 
         /*
          * Kept so that we can open the target instead if the server tells
@@ -1904,6 +1905,7 @@ open_cb(struct smb2_context *smb2, int status,
 
         memcpy(fh->file_id, rep->file_id, SMB2_FD_SIZE);
         fh->end_of_file = rep->end_of_file;
+        fh->file_attributes = rep->file_attributes;
         fh->cb(smb2, 0, fh, fh->cb_data);
 }
 
@@ -4628,6 +4630,18 @@ smb2_file_id *
 smb2_get_file_id(struct smb2fh *fh)
 {
         return &fh->file_id;
+}
+
+uint32_t
+smb2_get_open_file_attributes(struct smb2fh *fh)
+{
+        return fh->file_attributes;
+}
+
+int64_t
+smb2_get_open_end_of_file(struct smb2fh *fh)
+{
+        return fh->end_of_file;
 }
 
 struct smb2fh *
