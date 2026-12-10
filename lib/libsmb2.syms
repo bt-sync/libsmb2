@@ -74,6 +74,7 @@ smb2_echo
 smb2_echo_async
 smb2_fd_event_callbacks
 smb2_fh_from_file_id
+smb2_free
 smb2_free_data
 smb2_free_pdu
 smb2_fstat

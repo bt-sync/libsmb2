@@ -421,7 +421,7 @@ void smb2_set_version(struct smb2_context *smb2,
 */
 #define LIBSMB2_MAJOR_VERSION 7
 #define LIBSMB2_MINOR_VERSION 0
-#define LIBSMB2_PATCH_VERSION 0
+#define LIBSMB2_PATCH_VERSION 1
 
 struct smb2_libversion
 {
@@ -1661,15 +1661,23 @@ struct smb2_utf16 {
         uint16_t val[1];
 };
 
-/* Returns a string converted to UTF-16 format. Use free() to release
+/* Returns a string converted to UTF-16 format. Use smb2_free() to release
  * the utf16 string.
  */
 struct smb2_utf16 *smb2_utf8_to_utf16(const char *utf8);
 
-/* Returns a string converted to UTF8 format. Use free() to release
+/* Returns a string converted to UTF8 format. Use smb2_free() to release
  * the utf8 string.
  */
 const char *smb2_utf16_to_utf8(const uint16_t *str, size_t len);
+
+/*
+ * Releases memory that libsmb2 allocated and handed over without a release
+ * call of its own, such as the string smb2_utf16_to_utf8() returns. A caller
+ * in another module must use it instead of its own free(): libsmb2 built as
+ * a DLL with its own C runtime has its own heap.
+ */
+void smb2_free(void *ptr);
 
 /************* Server-side API **********************************************/
 struct smb2_server;

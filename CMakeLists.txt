@@ -45,9 +45,9 @@ if(NOT ESP_PLATFORM)
   else()
     project(libsmb2
             LANGUAGES C
-            VERSION 7.0.0
+            VERSION 7.0.1
     )  
-    set(VERSION 7.0.0)
+    set(VERSION 7.0.1)
     set(PACKAGE "libsmb2")
     set(PACKAGE_BUGREPORT "ronniesahlberg@gmail.com")
     set(PACKAGE_NAME "libsmb2")
