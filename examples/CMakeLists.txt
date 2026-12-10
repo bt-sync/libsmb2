@@ -19,7 +19,8 @@ set(SOURCES smb2-cat-async
             smb2-notify
             smb2-set-security-info
             smb2-compound
-            smb2-link-sync)
+            smb2-link-sync
+            smb2-rename-replace-open)
 
 # The examples above need a POSIX host (poll.h and friends). On Windows,
 # build the ones written for it instead.
