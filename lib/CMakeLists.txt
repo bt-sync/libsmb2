@@ -1,9 +1,5 @@
 include("${CMAKE_CURRENT_LIST_DIR}/sources.cmake")
 
-if(NOT ESP_PLATFORM AND NOT (IOP AND BUILD_IRX))
-  list(APPEND SMB2_CORE_SOURCES aes_apple.c)
-endif()
-
 if(IOP AND BUILD_IRX)
   set(SOURCES
             ps2/entropy.c

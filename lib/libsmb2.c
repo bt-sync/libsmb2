@@ -94,8 +94,7 @@
 
 #include "compat.h"
 
-#include "sha.h"
-#include "sha-private.h"
+#include "smb2-crypto.h"
 
 #include "slist.h"
 #include "smb2.h"
@@ -804,23 +803,28 @@ static void smb2_kdf(const uint8_t *derivation_key, uint32_t derivation_key_len,
                      uint8_t *derived_key, uint32_t out_len)
 {
         unsigned char nul = 0;
-        const uint32_t counter = htobe32(1);
-        const uint32_t keylen = htobe32(out_len * 8);
+        uint32_t counter = htobe32(1);
+        uint32_t keylen = htobe32(out_len * 8);
         uint8_t input_key[SMB2_ENC_KEY_SIZE_MAX] = {0};
-        HMACContext ctx;
-        uint8_t digest[USHAMaxHashSize];
+        uint8_t digest[SMB2_SHA256_SIZE] = {0};
+        struct smb2_iovec iov[5];
 
         if (ki_len < SMB2_KEY_SIZE) {
                 ki_len = SMB2_KEY_SIZE;
         }
         memcpy(input_key, derivation_key, MIN(ki_len, derivation_key_len));
-        hmacReset(&ctx, SHA256, input_key, ki_len);
-        hmacInput(&ctx, (unsigned char *)&counter, sizeof(counter));
-        hmacInput(&ctx, (unsigned char *)label, label_len);
-        hmacInput(&ctx, &nul, 1);
-        hmacInput(&ctx, (unsigned char *)context, context_len);
-        hmacInput(&ctx, (unsigned char *)&keylen, sizeof(keylen));
-        hmacResult(&ctx, digest);
+        memset(iov, 0, sizeof(iov));
+        iov[0].buf = (uint8_t *)&counter;
+        iov[0].len = sizeof(counter);
+        iov[1].buf = (uint8_t *)label;
+        iov[1].len = label_len;
+        iov[2].buf = &nul;
+        iov[2].len = 1;
+        iov[3].buf = (uint8_t *)context;
+        iov[3].len = context_len;
+        iov[4].buf = (uint8_t *)&keylen;
+        iov[4].len = sizeof(keylen);
+        smb2_hmac_sha256(input_key, ki_len, iov, 5, digest);
         memcpy(derived_key, digest, out_len);
 }
 
@@ -850,15 +854,10 @@ int
 smb3_update_preauth_hash(struct smb2_context *smb2, int niov,
                          struct smb2_iovec *iov)
 {
-        int i;
-        USHAContext tctx;
-
-        USHAReset(&tctx, SHA512);
-        USHAInput(&tctx, smb2->preauthhash, SMB2_PREAUTH_HASH_SIZE);
-        for (i = 0; i < niov; i++) {
-                USHAInput(&tctx, iov[i].buf, iov[i].len);
+        if (smb2_sha512(smb2->preauthhash, SMB2_PREAUTH_HASH_SIZE, iov, niov, smb2->preauthhash)) {
+                smb2_set_error(smb2, "Failed to update the preauth hash");
+                return -1;
         }
-        USHAResult(&tctx, smb2->preauthhash);
 
         return 0;
 }
@@ -1223,7 +1222,6 @@ negotiate_cb(struct smb2_context *smb2, int status,
 {
         struct connect_data *c_data = private_data;
         struct smb2_negotiate_reply *rep = command_data;
-        uint32_t spnego_mechs;
         int ret;
 
         smb3_update_preauth_hash(smb2, smb2->in.niov - 1, &smb2->in.iov[1]);
@@ -1313,87 +1311,30 @@ negotiate_cb(struct smb2_context *smb2, int status,
          * where signing actually gets disabled, once sealing is real.
          */
 
-        /* if there is a gssapi blob in the reply, parse it to determine which
-         * mechanisms are supported if caller hasn't explicitly set security
-         */
-        spnego_mechs = 0;
-        if (smb2->sec == SMB2_SEC_UNDEFINED &&
-                        rep->security_buffer && rep->security_buffer_length) {
-                smb2_spnego_unwrap_gssapi(smb2, rep->security_buffer,
-                        rep->security_buffer_length, 1,
-                        NULL, &spnego_mechs);
 #if defined(HAVE_LIBKRB5) || defined(HAVE_SSPI)
-                if (spnego_mechs & SPNEGO_MECHANISM_KRB5) {
-                        smb2->sec = SMB2_SEC_KRB5;
-                }
-#endif
-                if (smb2->sec == SMB2_SEC_UNDEFINED &&
-                                (spnego_mechs & SPNEGO_MECHANISM_NTLMSSP)) {
-                        smb2->sec = SMB2_SEC_NTLMSSP;
-                }
-        }
         if (smb2->sec == SMB2_SEC_UNDEFINED) {
-#if defined(HAVE_LIBKRB5) || defined(HAVE_SSPI)
                 smb2->sec = SMB2_SEC_KRB5;
-#else
-                smb2->sec = SMB2_SEC_NTLMSSP;
-#endif
         }
-
-        if (smb2->sec == SMB2_SEC_NTLMSSP) {
-                c_data->auth_data = ntlmssp_init_context(smb2->user,
-                                                         smb2->password,
-                                                         smb2->domain,
-                                                         smb2->workstation,
-                                                         smb2->client_challenge);
+#endif
+        if (smb2->sec != SMB2_SEC_KRB5 && smb2->sec != SMB2_SEC_IAKERB) {
+                smb2_set_error(smb2, "NTLMSSP is not supported, only Kerberos (libkrb5 or SSPI)");
+                smb2_close_context(smb2);
+                c_data->cb(smb2, -EPROTONOSUPPORT, NULL, c_data->cb_data);
+                free_c_data(smb2, c_data);
+                return;
         }
 #ifdef HAVE_LIBKRB5
-        else {
-                c_data->auth_data = krb5_negotiate_reply(smb2,
-                                                         c_data->server,
-                                                         smb2->domain,
-                                                         c_data->user,
-                                                         smb2->password);
-                /*
-                 * If Kerberos cannot be initialized (no realm, no creds, …)
-                 * but the server also offered NTLMSSP, fall back so guest and
-                 * password auth still work. Without this the client closes
-                 * after negotiate and never sends SessionSetup.
-                 */
-                if (c_data->auth_data == NULL &&
-                    smb2->sec != SMB2_SEC_IAKERB &&
-                    (spnego_mechs & SPNEGO_MECHANISM_NTLMSSP)) {
-                        smb2_set_error(smb2, "");
-                        smb2->sec = SMB2_SEC_NTLMSSP;
-                        c_data->auth_data = ntlmssp_init_context(
-                                                         smb2->user,
-                                                         smb2->password,
-                                                         smb2->domain,
-                                                         smb2->workstation,
-                                                         smb2->client_challenge);
-                }
-        }
+        c_data->auth_data = krb5_negotiate_reply(smb2,
+                                                 c_data->server,
+                                                 smb2->domain,
+                                                 c_data->user,
+                                                 smb2->password);
 #elif defined(HAVE_SSPI)
-        else {
-                c_data->auth_data = sspi_negotiate_reply(smb2,
-                                                         c_data->server,
-                                                         smb2->domain,
-                                                         c_data->user,
-                                                         smb2->password);
-                /* as above, unless the caller handed us a credential,
-                 * which only SSPI can use */
-                if (c_data->auth_data == NULL && !smb2->sspi_cred_set &&
-                    (spnego_mechs & SPNEGO_MECHANISM_NTLMSSP)) {
-                        smb2_set_error(smb2, "");
-                        smb2->sec = SMB2_SEC_NTLMSSP;
-                        c_data->auth_data = ntlmssp_init_context(
-                                                         smb2->user,
-                                                         smb2->password,
-                                                         smb2->domain,
-                                                         smb2->workstation,
-                                                         smb2->client_challenge);
-                }
-        }
+        c_data->auth_data = sspi_negotiate_reply(smb2,
+                                                 c_data->server,
+                                                 smb2->domain,
+                                                 c_data->user,
+                                                 smb2->password);
 #endif
         if (c_data->auth_data == NULL) {
                 smb2_close_context(smb2);

@@ -13,17 +13,7 @@ noinst_PROGRAMS += sync-stat-unit
 
 noinst_PROGRAMS += set-info-unit io-limits-unit notify-handle-unit
 
-noinst_PROGRAMS += aes128ccm-test
-aes128ccm_test_SOURCES = aes128ccm-test.c ../lib/aes128ccm.c ../lib/aes-armv8.c \
-        ../lib/aes.c ../lib/aes_apple.c ../lib/aes_reference.c
-aes128ccm_test_LDADD = $(MAYBE_LIBCRYPTO)
-
-noinst_PROGRAMS += entropy-unit iop-entropy-unit
-
-iop_entropy_unit_SOURCES = iop-entropy-unit.c ../lib/ps2/entropy.c \
-        ../lib/hmac.c ../lib/usha.c ../lib/sha224-256.c
-iop_entropy_unit_CFLAGS = $(AM_CFLAGS) -DUSE_SHA384_SHA512=0
-iop_entropy_unit_LDADD =
+noinst_PROGRAMS += entropy-unit
 
 EXTRA_PROGRAMS = ld_sockerr
 CLEANFILES = ld_sockerr.o ld_sockerr.so
@@ -42,7 +32,6 @@ ld_sockerr.so: ld_sockerr.o
 T = "$(srcdir)"/test_*.sh
 
 test: $(noinst_PROGRAMS) $(bin_SCRIPTS)
-	./aes128ccm-test
 	./io-limits-unit
 	./notify-handle-unit
 	srcdir="$(srcdir)"; export srcdir; for TEST in $(T); do \

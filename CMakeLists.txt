@@ -188,19 +188,16 @@ endif()
     endif()
   endif()
 
-  option(ENABLE_OPENSSL "Use OpenSSL 3 libcrypto for signing and encryption" OFF)
-  if(ENABLE_OPENSSL)
-    # A parent project can define OpenSSL::Crypto to have its own libcrypto used
-    if(NOT TARGET OpenSSL::Crypto)
-      find_package(OpenSSL 3.0 COMPONENTS Crypto)
-      if(NOT OPENSSL_FOUND)
-        message(FATAL_ERROR "OpenSSL 3.0 or later libcrypto not found")
-      endif()
+  # All hashing, signing and encryption comes from OpenSSL 3 libcrypto.
+  # A parent project can define OpenSSL::Crypto to have its own libcrypto used
+  if(NOT TARGET OpenSSL::Crypto)
+    find_package(OpenSSL 3.0 COMPONENTS Crypto)
+    if(NOT OPENSSL_FOUND)
+      message(FATAL_ERROR "OpenSSL 3.0 or later libcrypto not found")
     endif()
-    message(STATUS "Build with OpenSSL")
-    set(HAVE_OPENSSL 1)
-    list(APPEND core_DEPENDS OpenSSL::Crypto)
   endif()
+  set(HAVE_OPENSSL 1)
+  list(APPEND core_DEPENDS OpenSSL::Crypto)
 
   if(NOT ESP_PLATFORM)
       include(cmake/ConfigureChecks.cmake)

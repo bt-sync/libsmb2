@@ -1,29 +1,19 @@
 # Core SMB2 sources. The DCE/RPC library is built separately in ../libdcerpc.
 set(SMB2_CORE_SOURCES
-    aes.c
-    aes_reference.c
-    aes128ccm.c
-    aes-armv8.c
     alloc.c
     asn1-ber.c
     compat.c
     errors.c
-    hmac.c
-    hmac-md5.c
     init.c
     krb5-wrapper.c
     libsmb2.c
-    md4c.c
-    md5.c
-    ntlmssp.c
+    ntlmssp-unsupported.c
     pdu.c
     quic.c
     smbdirect.c
     smbiocp.c
     sspi-wrapper.c
-    sha1.c
-    sha224-256.c
-    sha384-512.c
+    smb2-crypto.c
     smb2-cmd-cancel.c
     smb2-cmd-close.c
     smb2-cmd-create.c
@@ -56,5 +46,4 @@ set(SMB2_CORE_SOURCES
     sync.c
     timestamps.c
     unicode.c
-    usha.c
 )

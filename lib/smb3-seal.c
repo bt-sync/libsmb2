@@ -57,7 +57,6 @@
 
 #include "portable-endian.h"
 
-#include "aes128ccm.h"
 #include "slist.h"
 #include "smb2.h"
 #include "libsmb2.h"
@@ -67,15 +66,11 @@
 
 static const char xfer[4] = {0xFD, 'S', 'M', 'B'};
 
-#ifdef HAVE_OPENSSL
 #include <limits.h>
 #include <openssl/evp.h>
 
 #define SMB3_GCM(smb2) ((smb2)->cypher == SMB2_ENCRYPTION_AES_128_GCM || \
                         (smb2)->cypher == SMB2_ENCRYPTION_AES_256_GCM)
-#else
-#define SMB3_GCM(smb2) 0
-#endif
 
 /* serverin_key protects what the client sends, serverout_key what the
  * server sends. */
@@ -84,7 +79,6 @@ static const char xfer[4] = {0xFD, 'S', 'M', 'B'};
 #define UNSEAL_KEY(smb2) (smb2_is_server(smb2) ? \
                           (smb2)->serverin_key : (smb2)->serverout_key)
 
-#ifdef HAVE_OPENSSL
 /*
  * One cipher context per direction, keyed once per session key. A PDU
  * only sets a new nonce on it, which keeps the AES key schedule (and for
@@ -156,7 +150,6 @@ static int smb3_aead(struct smb2_context *smb2, int enc, uint8_t *nonce, uint8_t
         }
         return 0;
 }
-#endif
 
 int
 smb3_encrypt_pdu(struct smb2_context *smb2,
@@ -223,16 +216,8 @@ smb3_encrypt_pdu(struct smb2_context *smb2,
                 }
         }
 
-#ifdef HAVE_OPENSSL
         rc = smb3_aead(smb2, 1, &pdu->crypt[20], &pdu->crypt[20],
                        &pdu->crypt[52], spl - 52, &pdu->crypt[4]);
-#else
-        rc = aes128ccm_encrypt(SEAL_KEY(smb2),
-                               &pdu->crypt[20], 11,
-                               &pdu->crypt[20], 32,
-                               &pdu->crypt[52], spl - 52,
-                               &pdu->crypt[4], 16);
-#endif
         if (rc) {
                 smb2_set_error(smb2, "Failed to encrypt PDU");
                 free(pdu->crypt);
@@ -251,12 +236,7 @@ smb3_do_decrypt_pdu(struct smb2_context *smb2)
         struct smb2_iovec *data = &smb2->in.iov[smb2->in.niov - 1];
         int rc;
 
-#ifdef HAVE_OPENSSL
         rc = smb3_aead(smb2, 0, &hdr[20], &hdr[20], data->buf, data->len, &hdr[4]);
-#else
-        rc = aes128ccm_decrypt(UNSEAL_KEY(smb2), &hdr[20], 11, &hdr[20], 32,
-                               data->buf, data->len, &hdr[4], 16);
-#endif
         if (rc) {
                 smb2_set_error(smb2, "Failed to decrypt PDU");
                 return -1;

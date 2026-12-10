@@ -244,23 +244,16 @@ AS_IF([test "x$MAYBE_LIBRDMACM" != "x"], [
 ])
 AC_SUBST([MAYBE_LIBRDMACM])
 
-AC_ARG_WITH([openssl],
-            [AS_HELP_STRING([--with-openssl],
-                            [Use OpenSSL 3 libcrypto for signing and encryption (default: no)])])
+dnl  All hashing, signing and encryption comes from OpenSSL 3 libcrypto.
 MAYBE_LIBCRYPTO=""
-AS_IF([test "x$with_openssl" = "xyes"], [
-    AC_CHECK_HEADER([openssl/core_names.h], [
-        AC_CHECK_LIB([crypto], [EVP_MAC_fetch], [
-            AC_DEFINE([HAVE_OPENSSL], [1], [Whether we use OpenSSL's libcrypto])
-            MAYBE_LIBCRYPTO="-lcrypto"
-        ])
+AC_CHECK_HEADER([openssl/core_names.h], [
+    AC_CHECK_LIB([crypto], [EVP_MAC_fetch], [
+        AC_DEFINE([HAVE_OPENSSL], [1], [Whether we use OpenSSL's libcrypto])
+        MAYBE_LIBCRYPTO="-lcrypto"
     ])
-    AS_IF([test "x$MAYBE_LIBCRYPTO" = "x"], [
-        AC_MSG_ERROR([OpenSSL 3.0 or later libcrypto not found])
-    ])
-    AC_MSG_NOTICE([Build with OpenSSL])
-], [
-    AC_MSG_NOTICE([Build WITHOUT OpenSSL])
+])
+AS_IF([test "x$MAYBE_LIBCRYPTO" = "x"], [
+    AC_MSG_ERROR([OpenSSL 3.0 or later libcrypto not found])
 ])
 AC_SUBST([SMB2_PC_PRIVATE_LIBS], ["$MAYBE_LIBKRB5 $MAYBE_LIBQUIC $MAYBE_LIBRDMACM $MAYBE_LIBCRYPTO $LIBSOCKET"])
 AC_SUBST([MAYBE_LIBCRYPTO])
@@ -268,16 +261,6 @@ AC_SUBST([LIBSOCKET])
 
 dnl  Some of the Unix test helpers use dlsym. The core has no libdl dependency.
 AC_SEARCH_LIBS([dlsym], [dl])
-
-dnl  CommonCrypto.framework is not always reachable on Apple platforms
-dnl  (e.g. a toolchain that doesn't see Apple's framework headers at
-dnl  all). Check for CommonCryptor.h, the header that actually declares
-dnl  the Cryptor API aes_apple.c uses (unlike the CommonCrypto.h
-dnl  umbrella header, which only exists from the 10.9 SDK onward,
-dnl  CommonCryptor.h has shipped since CommonCrypto was introduced in
-dnl  the 10.5 SDK). aes.c falls back to the portable reference AES
-dnl  implementation when it is missing.
-AC_CHECK_HEADERS([CommonCrypto/CommonCryptor.h])
 
 dnl  Check for poll.h
 AC_CHECK_HEADERS([poll.h])

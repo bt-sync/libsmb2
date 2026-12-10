@@ -7,41 +7,23 @@ libsmb2_la_CPPFLAGS = -I$(abs_top_srcdir)/include \
 		      "-D_U_=__attribute__((unused))"
 
 libsmb2_la_SOURCES = \
-	aes.h \
-	aes_reference.c \
-	aes.c \
-	aes128ccm-private.h aes128ccm.h \
-	aes_apple.c \
-	aes128ccm.c \
-	aes-armv8.h \
-	aes-armv8.c \
 	alloc.c \
 	asn1-ber.c \
 	compat.c \
 	compat.h \
 	errors.c \
 	init.c \
-	hmac.c \
-	hmac-md5.h \
-	hmac-md5.c \
 	krb5-wrapper.h \
 	krb5-wrapper.c \
 	libsmb2.c \
-	md4.h \
-	md4c.c \
-	md5.h \
-	md5.c \
 	ntlmssp.h \
-	ntlmssp.c \
+	ntlmssp-unsupported.c \
+	smb2-crypto.h \
+	smb2-crypto.c \
 	pdu.c \
 	quic.c \
 	smbdirect.c \
 	smbiocp.c \
-	sha.h \
-	sha-private.h \
-	sha1.c \
-	sha224-256.c \
-	sha384-512.c \
 	smb2-cmd-cancel.c \
 	smb2-cmd-close.c \
 	smb2-cmd-create.c \
