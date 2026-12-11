@@ -59,307 +59,82 @@
 
 #include "smb2-signing.h"
 
-#define EBC 1
+#include <openssl/core_names.h>
+#include <openssl/evp.h>
 
-#ifndef CBC
-#define CBC 1
-#endif
-
-#include "aes.h"
-#include "sha.h"
-#include "sha-private.h"
-
-#define AES128_KEY_LEN     16
-#define AES_BLOCK_SIZE     16
-
-static
-int aes_cmac_shift_left(uint8_t data[AES128_KEY_LEN])
+/*
+ * The MAC context is created once per signing key and reinitialised for
+ * every PDU: fetching the algorithm and allocating the context each time
+ * costs more than the MAC itself on a small PDU.
+ */
+static EVP_MAC_CTX *smb2_sign_ctx(struct smb2_context *smb2)
 {
-        int i = 0;
-        int cin = 0;
-        int cout = 0;
+        EVP_MAC *m;
+        EVP_MAC_CTX *ctx;
+        OSSL_PARAM params[2];
+        int cmac = smb2->dialect > SMB2_VERSION_0210;
 
-        for (i = AES128_KEY_LEN - 1; i >= 0; i--) {
-            cout = ((int) data[i] & 0x80) >> 7;
-            data[i] = (data[i] << 1) | cin;
-            cin = cout;
+        if (smb2->sign_ctx != NULL) {
+                return smb2->sign_ctx;
         }
-
-        return cout;
+        m = EVP_MAC_fetch(NULL, cmac ? OSSL_MAC_NAME_CMAC : OSSL_MAC_NAME_HMAC, NULL);
+        if (m == NULL) {
+                return NULL;
+        }
+        ctx = EVP_MAC_CTX_new(m);
+        EVP_MAC_free(m);
+        if (ctx == NULL) {
+                return NULL;
+        }
+        params[0] = cmac ?
+                OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_CIPHER, "AES-128-CBC", 0) :
+                OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_DIGEST, "SHA256", 0);
+        params[1] = OSSL_PARAM_construct_end();
+        if (EVP_MAC_init(ctx, smb2->signing_key, SMB2_KEY_SIZE, params) != 1) {
+                EVP_MAC_CTX_free(ctx);
+                return NULL;
+        }
+        smb2->sign_ctx = ctx;
+        return ctx;
 }
 
-static
-void aes_cmac_xor(
-    uint8_t data[AES128_KEY_LEN],
-    const uint8_t value[AES128_KEY_LEN]
-    )
+static int smb2_openssl_mac(struct smb2_context *smb2, const struct smb2_iovec *iov,
+                            size_t niov, uint8_t mac[32])
 {
-        int i = 0;
+        EVP_MAC_CTX *ctx;
+        size_t i, len;
 
-        for (i = 0; i < AES128_KEY_LEN; i++) {
-            data[i] ^= value[i];
+        ctx = smb2_sign_ctx(smb2);
+        if (ctx == NULL) {
+                return -1;
         }
-}
-
-static
-void aes_cmac_sub_keys(
-    uint8_t key[AES128_KEY_LEN],
-    uint8_t sub_key1[AES128_KEY_LEN],
-    uint8_t sub_key2[AES128_KEY_LEN]
-    )
-{
-        uint8_t zero[AES128_KEY_LEN] = {0};
-        static const uint8_t rb[AES128_KEY_LEN] = {0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0x87};
-
-        AES128_ECB_encrypt(zero, key, sub_key1);
-        if (aes_cmac_shift_left(sub_key1)) {
-                aes_cmac_xor(sub_key1, rb);
+        /* restarting with a NULL key gives wrong CMACs (OpenSSL 3.5) */
+        if (EVP_MAC_init(ctx, smb2->signing_key, SMB2_KEY_SIZE, NULL) != 1) {
+                goto err;
         }
-
-        memcpy(sub_key2, sub_key1, AES128_KEY_LEN);
-
-        if (aes_cmac_shift_left(sub_key2)) {
-                aes_cmac_xor(sub_key2, rb);
-        }
-}
-
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-/* AES-CMAC with the CPU's AES instructions: the key expanded once per message, each block ten
- * instructions. The portable code below expands the key again for every 16-byte block and runs AES a
- * byte at a time, which limited a signed SMB3 transfer to a few MB/s on a PS5. Results are the same
- * (RFC 4493). Used when the compiler targets AES-NI (the PS5's Zen 2) or CPUID reports it. */
-#include <emmintrin.h>
-#include <wmmintrin.h>
-#ifndef __AES__
-#include <cpuid.h>
-#endif
-
-#define SMB2_AESNI __attribute__((target("aes,sse2")))
-
-SMB2_AESNI static __m128i smb2_aesni_expand(__m128i key, __m128i assist)
-{
-        assist = _mm_shuffle_epi32(assist, 0xff);
-        key = _mm_xor_si128(key, _mm_slli_si128(key, 4));
-        key = _mm_xor_si128(key, _mm_slli_si128(key, 4));
-        key = _mm_xor_si128(key, _mm_slli_si128(key, 4));
-        return _mm_xor_si128(key, assist);
-}
-
-#define SMB2_AESNI_ROUND(i, rcon) \
-        rk[i] = smb2_aesni_expand(rk[i - 1], _mm_aeskeygenassist_si128(rk[i - 1], rcon))
-
-SMB2_AESNI static void smb2_aesni_key(const uint8_t key[16], __m128i rk[11])
-{
-        rk[0] = _mm_loadu_si128((const __m128i *)(const void *)key);
-        SMB2_AESNI_ROUND(1, 0x01);
-        SMB2_AESNI_ROUND(2, 0x02);
-        SMB2_AESNI_ROUND(3, 0x04);
-        SMB2_AESNI_ROUND(4, 0x08);
-        SMB2_AESNI_ROUND(5, 0x10);
-        SMB2_AESNI_ROUND(6, 0x20);
-        SMB2_AESNI_ROUND(7, 0x40);
-        SMB2_AESNI_ROUND(8, 0x80);
-        SMB2_AESNI_ROUND(9, 0x1b);
-        SMB2_AESNI_ROUND(10, 0x36);
-}
-
-SMB2_AESNI static __m128i smb2_aesni_encrypt(__m128i b, const __m128i rk[11])
-{
-        int r;
-
-        b = _mm_xor_si128(b, rk[0]);
-        for (r = 1; r < 10; r++) {
-                b = _mm_aesenc_si128(b, rk[r]);
-        }
-        return _mm_aesenclast_si128(b, rk[10]);
-}
-
-static int smb2_aesni_available(void)
-{
-#ifdef __AES__
-        return 1;
-#else
-        /* contexts on several threads ask at once: every one finds the same
-         * answer, but the cache still has to be atomic */
-        static int known = -1;
-        int v = __atomic_load_n(&known, __ATOMIC_RELAXED);
-        unsigned int a, b, c, d;
-
-        if (v < 0) {
-                v = __get_cpuid(1, &a, &b, &c, &d) && (c & bit_AES) != 0;
-                __atomic_store_n(&known, v, __ATOMIC_RELAXED);
-        }
-        return v;
-#endif
-}
-
-/* the expanded key and CMAC's two subkeys (RFC 4493 2.3) */
-SMB2_AESNI static void smb2_aesni_setup(const uint8_t key[16], __m128i rk[11], uint8_t sub_key1[16],
-                                        uint8_t sub_key2[16])
-{
-        smb2_aesni_key(key, rk);
-        _mm_storeu_si128((__m128i *)(void *)sub_key1, smb2_aesni_encrypt(_mm_setzero_si128(), rk));
-        if (aes_cmac_shift_left(sub_key1)) {
-                sub_key1[15] ^= 0x87;
-        }
-        memcpy(sub_key2, sub_key1, 16);
-        if (aes_cmac_shift_left(sub_key2)) {
-                sub_key2[15] ^= 0x87;
-        }
-}
-
-SMB2_AESNI static void smb2_aesni_cmac(const uint8_t key[16], const uint8_t *msg, uint64_t msg_len,
-                                       uint8_t mac[16])
-{
-        __m128i rk[11];
-        uint8_t sub_key1[16], sub_key2[16], last[16];
-        uint64_t n = (msg_len + 15) / 16;
-        uint64_t rem = msg_len % 16;
-        uint64_t i;
-        int complete = n != 0 && rem == 0;
-        __m128i x;
-
-        smb2_aesni_setup(key, rk, sub_key1, sub_key2);
-        if (n == 0) {
-                n = 1;
-        }
-        x = _mm_setzero_si128();
-        for (i = 0; i < n - 1; i++) {
-                x = smb2_aesni_encrypt(_mm_xor_si128(x, _mm_loadu_si128((const __m128i *)(const void *)(msg + i * 16))), rk);
-        }
-        if (complete) {
-                memcpy(last, msg + i * 16, 16);
-                aes_cmac_xor(last, sub_key1);
-        } else {
-                memcpy(last, msg + i * 16, (size_t)rem);
-                last[rem] = 0x80;
-                memset(last + rem + 1, 0, 16 - ((size_t)rem + 1));
-                aes_cmac_xor(last, sub_key2);
-        }
-        x = smb2_aesni_encrypt(_mm_xor_si128(x, _mm_loadu_si128((const __m128i *)(const void *)last)), rk);
-        _mm_storeu_si128((__m128i *)(void *)mac, x);
-}
-
-/* Copies want bytes of the message from iovec *v at offset *at onwards, crossing into the next iovecs. */
-static void smb2_iov_gather(const struct smb2_iovec *iov, size_t niov, size_t *v, size_t *at, uint8_t *out,
-                            size_t want)
-{
-        while (want > 0 && *v < niov) {
-                size_t take = iov[*v].len - *at;
-
-                if (take > want) {
-                        take = want;
-                }
-                if (take > 0) { /* an empty iovec may have no buffer */
-                        memcpy(out, iov[*v].buf + *at, take);
-                }
-                out += take;
-                want -= take;
-                *at += take;
-                if (*at == iov[*v].len) {
-                        (*v)++;
-                        *at = 0;
+        for (i = 0; i < niov; i++) {
+                if (iov[i].len && EVP_MAC_update(ctx, iov[i].buf, iov[i].len) != 1) {
+                        goto err;
                 }
         }
+        if (EVP_MAC_final(ctx, mac, &len, 32) != 1) {
+                goto err;
+        }
+        return 0;
+ err:
+        EVP_MAC_CTX_free(ctx);
+        smb2->sign_ctx = NULL;
+        return -1;
 }
 
-/* The same CMAC over a message in pieces, without first copying it into one buffer: a signed 1 MB read
- * or write allocated and copied the whole message for every signature. */
-SMB2_AESNI static void smb2_aesni_cmac_iov(const uint8_t key[16], const struct smb2_iovec *iov, size_t niov,
-                                           uint64_t msg_len, uint8_t mac[16])
+void smb2_crypto_reset(struct smb2_context *smb2)
 {
-        __m128i rk[11];
-        uint8_t sub_key1[16], sub_key2[16], last[16];
-        uint64_t n = (msg_len + 15) / 16;
-        uint64_t rem = msg_len % 16;
-        uint64_t i;
-        int complete = n != 0 && rem == 0;
-        size_t v = 0, at = 0;
-        __m128i x = _mm_setzero_si128();
-
-        smb2_aesni_setup(key, rk, sub_key1, sub_key2);
-        if (n == 0) {
-                n = 1;
-        }
-        for (i = 0; i < n - 1; i++) {
-                __m128i m;
-
-                while (v < niov && at == iov[v].len) {
-                        v++;
-                        at = 0;
-                }
-                if (v < niov && iov[v].len - at >= 16) {
-                        m = _mm_loadu_si128((const __m128i *)(const void *)(iov[v].buf + at));
-                        at += 16;
-                } else {
-                        uint8_t block[16];
-
-                        smb2_iov_gather(iov, niov, &v, &at, block, 16);
-                        m = _mm_loadu_si128((const __m128i *)(const void *)block);
-                }
-                x = smb2_aesni_encrypt(_mm_xor_si128(x, m), rk);
-        }
-        memset(last, 0, 16);
-        if (complete) {
-                smb2_iov_gather(iov, niov, &v, &at, last, 16);
-                aes_cmac_xor(last, sub_key1);
-        } else {
-                smb2_iov_gather(iov, niov, &v, &at, last, (size_t)rem);
-                last[rem] = 0x80;
-                aes_cmac_xor(last, sub_key2);
-        }
-        x = smb2_aesni_encrypt(_mm_xor_si128(x, _mm_loadu_si128((const __m128i *)(const void *)last)), rk);
-        _mm_storeu_si128((__m128i *)(void *)mac, x);
-}
-#endif
-
-void smb3_aes_cmac_128(uint8_t key[AES128_KEY_LEN],
-                   uint8_t * msg,
-                   uint64_t msg_len,
-                   uint8_t mac[AES128_KEY_LEN]
-                  )
-{
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-        if (smb2_aesni_available()) {
-                smb2_aesni_cmac(key, msg, msg_len, mac);
-                return;
-        }
-#endif
-        uint8_t sub_key1[AES128_KEY_LEN] = {0};
-        uint8_t sub_key2[AES128_KEY_LEN] = {0};
-        uint8_t scratch[AES128_KEY_LEN] = {0};
-        uint64_t n = (msg_len + AES128_KEY_LEN - 1) / AES128_KEY_LEN;
-        uint64_t rem = msg_len % AES128_KEY_LEN;
-        uint64_t i = 0;
-        int is_last_block_complete = n != 0 && rem == 0;
-
-        if (n == 0) {
-                n = 1;
-        }
-
-        aes_cmac_sub_keys(key, sub_key1, sub_key2);
-
-        memset(mac, 0, AES128_KEY_LEN);
-
-        for (i = 0; i < n - 1; i++) {
-                aes_cmac_xor(mac, &msg[i*AES128_KEY_LEN]);
-                AES128_ECB_encrypt(mac, key, scratch);
-                memcpy(mac, scratch, AES128_KEY_LEN);
-        }
-
-        if (is_last_block_complete) {
-                memcpy(scratch, &msg[i*AES128_KEY_LEN], AES128_KEY_LEN);
-                aes_cmac_xor(scratch, sub_key1);
-        } else {
-                memcpy(scratch, &msg[i*AES128_KEY_LEN], (size_t)rem);
-                scratch[rem] = 0x80;
-                memset(&scratch[rem + 1], 0, AES128_KEY_LEN - ((size_t)rem + 1));
-                aes_cmac_xor(scratch, sub_key2);
-        }
-
-        aes_cmac_xor(mac, scratch);
-        AES128_ECB_encrypt(mac, key, scratch);
-        memcpy(mac, scratch, AES128_KEY_LEN);
+        EVP_MAC_CTX_free(smb2->sign_ctx);
+        EVP_CIPHER_CTX_free(smb2->seal_ctx);
+        EVP_CIPHER_CTX_free(smb2->unseal_ctx);
+        smb2->sign_ctx = NULL;
+        smb2->seal_ctx = NULL;
+        smb2->unseal_ctx = NULL;
 }
 
 int
@@ -370,51 +145,16 @@ smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
         /* Clear the smb2 header signature field field */
         memset(iov[0].buf + 48, 0, 16);
 
-        if (smb2->dialect > SMB2_VERSION_0210) {
-                size_t i = 0;
-                size_t len = 0, offset = 0;
-                uint8_t aes_mac[AES_BLOCK_SIZE];
-                /* combine the buffers into one */
-                uint8_t *msg = NULL;
+        {
+                uint8_t mac[32];
 
-                for (i=0; i < niov; i++) {
-                        len += iov[i].len;
-                }
-#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
-                if (smb2_aesni_available()) {
-                        smb2_aesni_cmac_iov(smb2->signing_key, iov, niov, len, aes_mac);
-                        memcpy(&signature[0], aes_mac, SMB2_SIGNATURE_SIZE);
-                        return 0;
-                }
-#endif
-                msg = (uint8_t *) malloc(len);
-                if (msg == NULL) {
-                        smb2_set_error(smb2, "Failed to allocate buffer for "
-                                       "signature calculation");
+                if (smb2_openssl_mac(smb2, iov, niov, mac)) {
+                        smb2_set_error(smb2, "Failed to calculate the signature");
                         return -1;
                 }
-
-                for (i=0; i < niov; i++) {
-                        memcpy(msg + offset, iov[i].buf, iov[i].len);
-                        offset += iov[i].len;
-                }
-                smb3_aes_cmac_128(smb2->signing_key, msg, offset, aes_mac);
-                free(msg);
-                memcpy(&signature[0], aes_mac, SMB2_SIGNATURE_SIZE);
-        } else {
-                HMACContext ctx;
-                uint8_t digest[USHAMaxHashSize];
-                size_t i;
-
-                hmacReset(&ctx, SHA256, &smb2->signing_key[0], SMB2_KEY_SIZE);
-                for (i=0; i < niov; i++) {
-                        hmacInput(&ctx, iov[i].buf, iov[i].len);
-                }
-                hmacResult(&ctx, digest);
-                memcpy(&signature[0], digest, SMB2_SIGNATURE_SIZE);
+                memcpy(&signature[0], mac, SMB2_SIGNATURE_SIZE);
+                return 0;
         }
-
-        return 0;
 }
 
 int

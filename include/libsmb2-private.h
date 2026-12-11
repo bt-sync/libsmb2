@@ -55,6 +55,8 @@ extern "C" {
 
 #define SMB2_SIGNATURE_SIZE 16
 #define SMB2_KEY_SIZE 16
+/* AES-256 encryption keys */
+#define SMB2_ENC_KEY_SIZE_MAX 32
 
 #define SMB2_MAX_VECTORS 256
 
@@ -184,6 +186,21 @@ struct smb2_context {
         int rdma;
         struct smb2_rdma *rdma_conn;
 #endif
+#ifdef HAVE_SMB2_IOCP
+        /* smb2_iocp_attach(): overlapped I/O through the caller's I/O
+         * completion port instead of readiness polling, see smbiocp.c.
+         * iocp_socks are the sockets being connected, and the connected
+         * one (smb2->fd). */
+        void *iocp_port;
+        uintptr_t iocp_key;
+        struct smb2_iocp_sock *iocp_socks;
+#endif
+#ifdef HAVE_SSPI
+        /* smb2_set_sspi_cred(): a copy of the caller's CredHandle (not
+         * owned), see sspi-wrapper.c */
+        uintptr_t sspi_cred[2];
+        int sspi_cred_set;
+#endif
 
         enum smb2_sec sec;
 
@@ -204,12 +221,19 @@ struct smb2_context {
         const char *server;
         const char *share;
         const char *user;
+        /* Server: local account of the Kerberos client, from gss_localname */
+        char *local_user;
 
         /* Only used with --without-libkrb5 */
         const char *password;
         const char *domain;
         const char *workstation;
         char client_challenge[8];
+#if defined(__amigaos4__) || defined(__SWITCH__) || defined(__3DS__)
+#define SMB2_BATCH_NONCES 1
+        uint8_t nonce_bytes[12 * 16];
+        size_t nonce_bytes_left;
+#endif
 
         void *opaque;
 
@@ -237,12 +261,18 @@ struct smb2_context {
         uint8_t sign:1;
         /* SMB3 encryption keys derived; sealed clients refuse plaintext from here on */
         uint8_t enc_keys_ready:1;
+        /* server: the client's NEGOTIATE had an encryption context */
+        uint8_t enc_cap_offered:1;
         uint8_t signing_key[SMB2_KEY_SIZE];
         uint8_t application_key[SMB2_KEY_SIZE];
-        uint8_t serverin_key[SMB2_KEY_SIZE];
-        uint8_t serverout_key[SMB2_KEY_SIZE];
+        uint8_t serverin_key[SMB2_ENC_KEY_SIZE_MAX];
+        uint8_t serverout_key[SMB2_ENC_KEY_SIZE_MAX];
         uint8_t salt[SMB2_SALT_SIZE];
         uint16_t cypher;
+        /* OpenSSL contexts keyed with the keys above, see smb2_crypto_reset() */
+        void *sign_ctx;
+        void *seal_ctx;
+        void *unseal_ctx;
         uint8_t preauthhash[SMB2_PREAUTH_HASH_SIZE];
         /* on the list smb2_active_contexts() returns: a server's context */
         int on_active_list;
@@ -272,6 +302,21 @@ struct smb2_context {
         struct smb2_pdu *outqueue;
         struct smb2_pdu *waitqueue;
 
+        /* Set while the encryption-abort path in smb2_queue_pdu() fires
+         * the aborted chain's callbacks. A callback that queues another
+         * command must not re-enter that path: the new chain is not
+         * fired, and queue_rejected is set so the caller can free its
+         * state and return an error instead of promising a callback. */
+        int in_queue_abort;
+        int queue_rejected;
+
+        /*
+         * Handles the caller has not closed yet; swept by
+         * smb2_destroy_context().
+         */
+        struct smb2fh *fhs;
+        struct smb2dir *dirs;
+
         /*
          * For receiving PDUs
          */
@@ -284,6 +329,7 @@ struct smb2_context {
         struct smb2_header hdr;
         /* Offset into smb2->in where the payload for the current PDU starts */
         size_t payload_offset;
+        size_t header_iov; /* first vector of the current compound member */
 
         /* Pointer to the current PDU that we are receiving the reply for.
          * Only valid once the full smb2 header has been received.
@@ -417,6 +463,8 @@ struct smb2_pdu {
          * instead of the generic SMB2 error format.
          */
         uint32_t ctl_code;
+        /* this error reply uses the IOCTL reply format */
+        int ioctl_reply_format;
 
         /* For encrypted PDUs */
         uint8_t seal:1;
@@ -447,6 +495,12 @@ struct smb2dir {
         struct smb2_dirent_internal *entries;
         struct smb2_dirent_internal *current_entry;
         int index;
+
+        /* All open smb2dir are tracked on their context, so
+         * smb2_destroy_context() can free the ones the caller did not
+         * close, as its contract promises. Doubly linked: opendir
+         * cancellation frees the dir without a context to look it up. */
+        struct smb2dir *next, **prev;
 };
 
 
@@ -463,6 +517,10 @@ void smb2_close_connecting_fds(struct smb2_context *smb2);
 #endif
 struct iovec;
 int smb2_quic_handshake_start(struct smb2_context *smb2);
+int smb2_quic_server_handshake_start(struct smb2_context *smb2,
+                                     const char *cert_file,
+                                     const char *key_file);
+int smb2_quic_listen(uint16_t port, int max_connections, int *out_fd);
 int smb2_quic_handshake_service(struct smb2_context *smb2);
 int smb2_quic_events(struct smb2_context *smb2);
 ssize_t smb2_quic_writev(struct smb2_context *smb2,
@@ -487,6 +545,41 @@ void smb2_rdma_cap_io_sizes(struct smb2_context *smb2);
 void smb2_rdma_reset(struct smb2_context *smb2);
 #else
 #define smb2_rdma_reset(smb2) do { } while (0)
+#endif
+
+#ifdef HAVE_SMB2_IOCP
+struct iovec;
+struct addrinfo;
+/* smb2_iocp_service() results besides 0 and -1 */
+#define SMB2_IOCP_CONNECTED      1
+#define SMB2_IOCP_CONNECT_FAILED 2
+/* Addresses connected to in parallel: smb2_connect_async() interleaves
+ * the address families, so normally one IPv6 and one IPv4 address. Unlike
+ * the Happy Eyeballs of the poll interface this needs no caller-driven
+ * timer, and a refused connect takes seconds on windows. */
+#define SMB2_IOCP_PARALLEL_CONNECTS 2
+int smb2_iocp_connect(struct smb2_context *smb2, const struct addrinfo *ai,
+                      t_socket *fd_out);
+int smb2_iocp_service(struct smb2_context *smb2, t_socket *fd, int *err);
+int smb2_iocp_flush(struct smb2_context *smb2);
+int smb2_iocp_broken(struct smb2_context *smb2);
+ssize_t smb2_iocp_writev(struct smb2_context *smb2,
+                         const struct iovec *iov, int iovcnt);
+ssize_t smb2_iocp_readv(struct smb2_context *smb2,
+                        const struct iovec *iov, int iovcnt);
+void smb2_iocp_close(struct smb2_context *smb2, t_socket fd);
+/* Close a socket of the context: an IOCP socket must not be closed
+ * directly, its overlapped operations still in flight outlive it. */
+#define smb2_close_socket(smb2, fd)                                     \
+        do {                                                            \
+                if ((smb2)->iocp_port != NULL) {                        \
+                        smb2_iocp_close((smb2), (fd));                  \
+                } else {                                                \
+                        close(fd);                                      \
+                }                                                       \
+        } while (0)
+#else
+#define smb2_close_socket(smb2, fd) close(fd)
 #endif
 
 void *smb2_alloc_init(struct smb2_context *smb2, size_t size);
@@ -515,13 +608,9 @@ struct smb2_pdu *smb2_find_pdu(struct smb2_context *smb2, uint64_t message_id);
 void smb2_add_active_context(struct smb2_context *smb2);
 void smb2_free_iovector(struct smb2_context *smb2, struct smb2_io_vectors *v);
 
-/*
- * Fill buf with len random bytes, using the strongest source this platform
- * offers. Always fills the buffer. Returns 0 if the bytes came from a
- * cryptographically strong source and -1 if it had to fall back to
- * random(), for callers that want to know.
- */
-int smb2_random_bytes(void *buf, size_t len);
+/* Fill the entire buffer from a cryptographic source or return -1 with errno set. */
+int smb2_random_bytes(void *buf, uint32_t len);
+int smb2_random_nonce(struct smb2_context *smb2, void *buf, int use_gcm);
 
 void smb2_oplock_break_notify(struct smb2_context *smb2, int status, void *command_data, void *cb_data);
 
@@ -529,6 +618,11 @@ int smb2_decode_header(struct smb2_context *smb2, struct smb2_iovec *iov,
                        struct smb2_header *hdr);
 int smb2_calc_signature(struct smb2_context *smb2, uint8_t *signature,
                         struct smb2_iovec *iov, size_t niov);
+/*
+ * Frees the OpenSSL contexts keyed with the signing and sealing keys.
+ * Has to be called whenever those keys change, they are rebuilt on use.
+ */
+void smb2_crypto_reset(struct smb2_context *smb2);
 
 int smb2_set_uint8(struct smb2_iovec *iov, int offset, uint8_t value);
 int smb2_set_uint16(struct smb2_iovec *iov, int offset, uint16_t value);
@@ -658,7 +752,7 @@ int smb2_process_ioctl_request_fixed(struct smb2_context *smb2,
                              struct smb2_pdu *pdu);
 int smb2_process_ioctl_request_variable(struct smb2_context *smb2,
                                 struct smb2_pdu *pdu);
-int smb2_ioctl_status_uses_reply_format(uint32_t ctl_code, uint32_t status);
+int smb2_ioctl_errors_may_use_reply_format(uint32_t ctl_code);
 
 int smb2_decode_file_basic_info(struct smb2_context *smb2,
                                 void *memctx,
@@ -809,11 +903,18 @@ int smb2_decode_reparse_data_buffer(struct smb2_context *smb2,
 int smb2_read_from_buf(struct smb2_context *smb2);
 void smb2_change_events(struct smb2_context *smb2, t_socket fd, int events);
 void smb2_timeout_pdus(struct smb2_context *smb2);
+void smb2_fail_pdus(struct smb2_context *smb2, uint32_t status);
 
 struct connect_data;                                           /* defined in libsmb2.c */
 void free_c_data(struct smb2_context*, struct connect_data*);  /* defined in libsmb2.c */
 
 int smb2_write_to_socket(struct smb2_context *smb2);
+
+/* Free a handle/dir and unlink it from its context's sweep list.
+ * smb2 may be NULL (cancellation paths unlink through the embedded
+ * back-pointers). Defined in libsmb2.c. */
+void free_smb2fh(struct smb2_context *smb2, struct smb2fh *fh);
+void free_smb2dir(struct smb2_context *smb2, struct smb2dir *dir);
         
 #ifdef __cplusplus
 }

@@ -32,6 +32,11 @@ jobs:
           languages: ${{ matrix.language }}
           queries: +security-and-quality
 
+      - name: Install dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y libssl-dev
+
       - name: Build CMake
         run: |
           cmake -S . -B build

@@ -21,11 +21,13 @@
 
 #include <smb2/smb2-errors.h>
 
-#ifdef HAVE_STDINT_H
+#include <stddef.h>
+#ifndef XBOX_PLATFORM
 #include <stdint.h>
 #endif
-
-#ifdef HAVE_TIME_H
+#if defined(__PS2__) && !defined(_EE)
+#include <ps2ip.h>  /* The IOP toolchain declares time_t in the network headers. */
+#else
 #include <time.h>
 #endif
 
@@ -106,6 +108,7 @@ enum smb2_command {
 
 #define SMB2_ENCRYPTION_AES_128_CCM        0x0001
 #define SMB2_ENCRYPTION_AES_128_GCM        0x0002
+#define SMB2_ENCRYPTION_AES_256_GCM        0x0004
 
 #define SMB2_NEGOTIATE_MAX_DIALECTS 10
 
@@ -368,6 +371,14 @@ struct smb2_srv_copychunk_reply {
 
 struct smb2fh;
 smb2_file_id *smb2_get_file_id(struct smb2fh *fh);
+
+/*
+ * File attributes and end of file the server reported in the reply to the
+ * create that opened fh. They are not updated by later operations on fh.
+ * Handles made by smb2_fh_from_file_id() report 0 for both.
+ */
+uint32_t smb2_get_open_file_attributes(struct smb2fh *fh);
+int64_t smb2_get_open_end_of_file(struct smb2fh *fh);
 
 /*
  * This creates a new smb2fh based on fileid.
