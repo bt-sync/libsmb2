@@ -1997,19 +1997,19 @@ close_cb(struct smb2_context *smb2, int status,
         free_smb2fh(smb2, fh);
 }
 
-int
-smb2_close_async(struct smb2_context *smb2, struct smb2fh *fh,
-                 smb2_command_cb cb, void *cb_data)
+struct smb2_pdu *
+smb2_close_async_pdu(struct smb2_context *smb2, struct smb2fh *fh,
+                     smb2_command_cb cb, void *cb_data)
 {
         struct smb2_close_request req;
         struct smb2_pdu *pdu;
 
         if (smb2 == NULL) {
-            return -EINVAL;
+            return NULL;
         }
         if (fh == NULL) {
             smb2_set_error(smb2, "File handle was NULL");
-            return -EINVAL;
+            return NULL;
         }
 
         fh->cb = cb;
@@ -2020,9 +2020,30 @@ smb2_close_async(struct smb2_context *smb2, struct smb2fh *fh,
         memcpy(req.file_id, fh->file_id, SMB2_FD_SIZE);
 
         pdu = smb2_cmd_close_async(smb2, &req, close_cb, fh);
-        smb2_set_tree_id_for_pdu(smb2, pdu, file_handle_tree_id(smb2, fh));
         if (pdu == NULL) {
                 smb2_set_error(smb2, "Failed to create close command");
+                return NULL;
+        }
+        smb2_set_tree_id_for_pdu(smb2, pdu, file_handle_tree_id(smb2, fh));
+        return pdu;
+}
+
+int
+smb2_close_async(struct smb2_context *smb2, struct smb2fh *fh,
+                 smb2_command_cb cb, void *cb_data)
+{
+        struct smb2_pdu *pdu;
+
+        if (smb2 == NULL) {
+            return -EINVAL;
+        }
+        if (fh == NULL) {
+            smb2_set_error(smb2, "File handle was NULL");
+            return -EINVAL;
+        }
+
+        pdu = smb2_close_async_pdu(smb2, fh, cb, cb_data);
+        if (pdu == NULL) {
                 return -ENOMEM;
         }
         smb2_queue_pdu(smb2, pdu);

@@ -421,7 +421,7 @@ void smb2_set_version(struct smb2_context *smb2,
 */
 #define LIBSMB2_MAJOR_VERSION 7
 #define LIBSMB2_MINOR_VERSION 0
-#define LIBSMB2_PATCH_VERSION 1
+#define LIBSMB2_PATCH_VERSION 2
 
 struct smb2_libversion
 {
@@ -1021,6 +1021,18 @@ struct smb2fh *smb2_open(struct smb2_context *smb2, const char *path, int flags)
  */
 int smb2_close_async(struct smb2_context *smb2, struct smb2fh *fh,
                      smb2_command_cb cb, void *cb_data);
+
+/*
+ * Builds the close of smb2_close_async() without queueing it, so it can head
+ * a compound. The callback is invoked and fh freed exactly as for
+ * smb2_close_async() once the pdu completes; if the pdu is freed unsent
+ * instead, fh is not freed.
+ *
+ * Returns the pdu, or NULL on failure (callback not invoked, fh untouched).
+ */
+struct smb2_pdu *smb2_close_async_pdu(struct smb2_context *smb2,
+                                      struct smb2fh *fh,
+                                      smb2_command_cb cb, void *cb_data);
 
 /*
  * Sync close()

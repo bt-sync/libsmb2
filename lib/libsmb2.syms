@@ -11,6 +11,7 @@ smb2_alloc_init
 smb2_bind_and_listen
 smb2_close
 smb2_close_async
+smb2_close_async_pdu
 smb2_close_context
 smb2_closedir
 smb2_cmd_cancel_async
