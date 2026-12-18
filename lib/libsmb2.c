@@ -798,9 +798,9 @@ tree_connect_cb(struct smb2_context *smb2, int status,
 /* SP800-108 counter mode KDF with HMAC-SHA256. ki_len bytes of the
  * derivation key are used, zero padded to at least 16, and out_len (16 or
  * 32) bytes are derived. */
-static void smb2_kdf(const uint8_t *derivation_key, uint32_t derivation_key_len, uint32_t ki_len,
-                     const char *label, uint32_t label_len, const char *context, uint32_t context_len,
-                     uint8_t *derived_key, uint32_t out_len)
+static int smb2_kdf(const uint8_t *derivation_key, uint32_t derivation_key_len, uint32_t ki_len,
+                    const char *label, uint32_t label_len, const char *context, uint32_t context_len,
+                    uint8_t *derived_key, uint32_t out_len)
 {
         unsigned char nul = 0;
         uint32_t counter = htobe32(1);
@@ -824,11 +824,14 @@ static void smb2_kdf(const uint8_t *derivation_key, uint32_t derivation_key_len,
         iov[3].len = context_len;
         iov[4].buf = (uint8_t *)&keylen;
         iov[4].len = sizeof(keylen);
-        smb2_hmac_sha256(input_key, ki_len, iov, 5, digest);
+        if (smb2_hmac_sha256(input_key, ki_len, iov, 5, digest) < 0) {
+                return -1;
+        }
         memcpy(derived_key, digest, out_len);
+        return 0;
 }
 
-void smb2_derive_key(
+int smb2_derive_key(
     uint8_t     *derivation_key,
     uint32_t    derivation_key_len,
     const char  *label,
@@ -838,8 +841,8 @@ void smb2_derive_key(
     uint8_t     derived_key[SMB2_KEY_SIZE]
     )
 {
-        smb2_kdf(derivation_key, derivation_key_len, SMB2_KEY_SIZE, label, label_len,
-                 context, context_len, derived_key, SMB2_KEY_SIZE);
+        return smb2_kdf(derivation_key, derivation_key_len, SMB2_KEY_SIZE, label, label_len,
+                        context, context_len, derived_key, SMB2_KEY_SIZE);
 }
 
 /* MS-SMB2 3.2.5.2 */
@@ -873,7 +876,16 @@ smb2_request_security_mode(struct smb2_context *smb2)
         return smb2->security_mode;
 }
 
-static void smb2_create_signing_key(struct smb2_context *smb2)
+static void smb2_clear_session_keys(struct smb2_context *smb2)
+{
+        memset(smb2->signing_key, 0, sizeof(smb2->signing_key));
+        memset(smb2->application_key, 0, sizeof(smb2->application_key));
+        memset(smb2->serverin_key, 0, sizeof(smb2->serverin_key));
+        memset(smb2->serverout_key, 0, sizeof(smb2->serverout_key));
+}
+
+/* Returns 0, or -1 if a key could not be derived; no key is set then */
+static int smb2_create_signing_key(struct smb2_context *smb2)
 {
         smb2_crypto_reset(smb2);
         /* Derive the signing key from session key
@@ -890,34 +902,36 @@ static void smb2_create_signing_key(struct smb2_context *smb2)
                        smb2->session_key,
                        MIN(smb2->session_key_size, SMB2_KEY_SIZE));
         } else if (smb2->dialect <= SMB2_VERSION_0302) {
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2AESCMAC,
-                                sizeof(SMB2AESCMAC),
-                                SmbSign,
-                                sizeof(SmbSign),
-                                smb2->signing_key);
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2APP,
-                                sizeof(SMB2APP),
-                                SmbRpc,
-                                sizeof(SmbRpc),
-                                smb2->application_key);
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2AESCCM,
-                                sizeof(SMB2AESCCM),
-                                ServerIn,
-                                sizeof(ServerIn),
-                                smb2->serverin_key);
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMB2AESCCM,
-                                sizeof(SMB2AESCCM),
-                                ServerOut,
-                                sizeof(ServerOut),
-                                smb2->serverout_key);
+                if (smb2_derive_key(smb2->session_key,
+                                    smb2->session_key_size,
+                                    SMB2AESCMAC,
+                                    sizeof(SMB2AESCMAC),
+                                    SmbSign,
+                                    sizeof(SmbSign),
+                                    smb2->signing_key) < 0 ||
+                    smb2_derive_key(smb2->session_key,
+                                    smb2->session_key_size,
+                                    SMB2APP,
+                                    sizeof(SMB2APP),
+                                    SmbRpc,
+                                    sizeof(SmbRpc),
+                                    smb2->application_key) < 0 ||
+                    smb2_derive_key(smb2->session_key,
+                                    smb2->session_key_size,
+                                    SMB2AESCCM,
+                                    sizeof(SMB2AESCCM),
+                                    ServerIn,
+                                    sizeof(ServerIn),
+                                    smb2->serverin_key) < 0 ||
+                    smb2_derive_key(smb2->session_key,
+                                    smb2->session_key_size,
+                                    SMB2AESCCM,
+                                    sizeof(SMB2AESCCM),
+                                    ServerOut,
+                                    sizeof(ServerOut),
+                                    smb2->serverout_key) < 0) {
+                        goto failed;
+                }
         } else if (smb2->dialect > SMB2_VERSION_0302) {
                 /* MS-SMB2 3.2.5.3.1: AES-256 keys come from the full session key */
                 uint32_t ki_len = SMB2_KEY_SIZE, out_len = SMB2_KEY_SIZE;
@@ -926,29 +940,37 @@ static void smb2_create_signing_key(struct smb2_context *smb2)
                         ki_len = MIN(smb2->session_key_size, SMB2_ENC_KEY_SIZE_MAX);
                         out_len = SMB2_ENC_KEY_SIZE_MAX;
                 }
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMBSigningKey,
-                                sizeof(SMBSigningKey),
-                                (char *)smb2->preauthhash,
-                                SMB2_PREAUTH_HASH_SIZE,
-                                smb2->signing_key);
-                smb2_derive_key(smb2->session_key,
-                                smb2->session_key_size,
-                                SMBAppKey,
-                                sizeof(SMBAppKey),
-                                (char *)smb2->preauthhash,
-                                SMB2_PREAUTH_HASH_SIZE,
-                                smb2->application_key);
-                smb2_kdf(smb2->session_key, smb2->session_key_size, ki_len,
-                         SMBC2SCipherKey, sizeof(SMBC2SCipherKey),
-                         (char *)smb2->preauthhash, SMB2_PREAUTH_HASH_SIZE,
-                         smb2->serverin_key, out_len);
-                smb2_kdf(smb2->session_key, smb2->session_key_size, ki_len,
-                         SMBS2CCipherKey, sizeof(SMBS2CCipherKey),
-                         (char *)smb2->preauthhash, SMB2_PREAUTH_HASH_SIZE,
-                         smb2->serverout_key, out_len);
+                if (smb2_derive_key(smb2->session_key,
+                                    smb2->session_key_size,
+                                    SMBSigningKey,
+                                    sizeof(SMBSigningKey),
+                                    (char *)smb2->preauthhash,
+                                    SMB2_PREAUTH_HASH_SIZE,
+                                    smb2->signing_key) < 0 ||
+                    smb2_derive_key(smb2->session_key,
+                                    smb2->session_key_size,
+                                    SMBAppKey,
+                                    sizeof(SMBAppKey),
+                                    (char *)smb2->preauthhash,
+                                    SMB2_PREAUTH_HASH_SIZE,
+                                    smb2->application_key) < 0 ||
+                    smb2_kdf(smb2->session_key, smb2->session_key_size, ki_len,
+                             SMBC2SCipherKey, sizeof(SMBC2SCipherKey),
+                             (char *)smb2->preauthhash, SMB2_PREAUTH_HASH_SIZE,
+                             smb2->serverin_key, out_len) < 0 ||
+                    smb2_kdf(smb2->session_key, smb2->session_key_size, ki_len,
+                             SMBS2CCipherKey, sizeof(SMBS2CCipherKey),
+                             (char *)smb2->preauthhash, SMB2_PREAUTH_HASH_SIZE,
+                             smb2->serverout_key, out_len) < 0) {
+                        goto failed;
+                }
         }
+        return 0;
+
+ failed:
+        smb2_clear_session_keys(smb2);
+        smb2_set_error(smb2, "Failed to derive the session keys");
+        return -1;
 }
 
 static void
@@ -1079,7 +1101,12 @@ session_setup_cb(struct smb2_context *smb2, int status,
                         return;
                 }
 
-                smb2_create_signing_key(smb2);
+                if (smb2_create_signing_key(smb2) < 0) {
+                        smb2_close_context(smb2);
+                        c_data->cb(smb2, -EACCES, NULL, c_data->cb_data);
+                        free_c_data(smb2, c_data);
+                        return;
+                }
                 if (smb2->dialect >= SMB2_VERSION_0300) {
                         smb2->enc_keys_ready = 1;
                 }
@@ -5914,7 +5941,10 @@ reply:
          */
         if (!more_processing_needed && have_valid_session_key &&
             smb2->session_key_size) {
-                smb2_create_signing_key(smb2);
+                if (smb2_create_signing_key(smb2) < 0) {
+                        smb2_close_context(smb2);
+                        return;
+                }
                 if (smb2->dialect >= SMB2_VERSION_0300) {
                         smb2->enc_keys_ready = 1;
                 }
