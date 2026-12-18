@@ -9,8 +9,6 @@
 /* Define to 1 if you have the <fcntl.h> header file. */
 #cmakedefine HAVE_FCNTL_H "@HAVE_FCNTL_H@"
 
-/* Define to 1 if you have the <CommonCrypto/CommonCryptor.h> header file. */
-#cmakedefine HAVE_COMMONCRYPTO_COMMONCRYPTOR_H "@HAVE_COMMONCRYPTO_COMMONCRYPTOR_H@"
 
 /* Define to 1 if you have the <sys/fcntl.h> header file. */
 #cmakedefine HAVE_SYS_FCNTL_H "@HAVE_SYS_FCNTL_H@"
@@ -26,6 +24,9 @@
 
 /* Whether we have librdmacm for SMB Direct */
 #cmakedefine HAVE_LIBRDMACM 1
+
+/* Whether we use OpenSSL's libcrypto */
+#cmakedefine HAVE_OPENSSL 1
 
 /* Whether we use gssapi_krb5 or not */
 #cmakedefine HAVE_LIBKRB5 "@HAVE_LIBKRB5@"

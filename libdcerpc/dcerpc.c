@@ -50,7 +50,6 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 #include <sys/unistd.h>
 #endif
 
-#include <endian.h>
 #include <errno.h>
 #ifdef HAVE_INTTYPES_H
 #include <inttypes.h>
@@ -95,9 +94,8 @@ THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND 
 
 struct dcerpc_service *dcerpc_services = NULL;
 
-#define container_of(ptr, type, member) ({                      \
-        const typeof( ((type *)0)->member ) *__mptr = (ptr);    \
-        (type *)(void *)( (char *)__mptr - offsetof(type,member) );})
+#define container_of(ptr, type, member)                         \
+        ((type *)(void *)((char *)(ptr) - offsetof(type, member)))
 
 /*
  * PDU-local memory allocator (no libsmb2 dependency).
@@ -108,12 +106,12 @@ struct dcerpc_service *dcerpc_services = NULL;
  */
 struct dcerpc_alloc_entry {
         struct dcerpc_alloc_entry *next;
-        char buf[0];
+        char buf[];
 };
 
 struct dcerpc_mem_header {
         struct dcerpc_alloc_entry *mem;
-        char buf[0];
+        char buf[];
 };
 
 static void *
@@ -235,12 +233,13 @@ struct dcerpc_context {
         char *auth_domain;
         char *auth_computer;
         int header_sign;
+        int pipe_failed;
         char error_string[1024];
 };
 
 static void dcerpc_set_error(struct dcerpc_context *dce,
                              const char *error_string, ...)
-        __attribute__((format(printf, 2, 3)));
+        DCERPC_PRINTF(2, 3);
 
 /*
  * Errors are kept in the dcerpc context, and are also copied to the
@@ -576,11 +575,13 @@ struct dcerpc_pdu {
         uint8_t *frag_buf;
         size_t frag_len;
         size_t frag_pos;
+        uint16_t write_length;
 
         /* Multi-fragment response reassembly (named-pipe / IOCTL) */
         uint8_t *reasm_buf;
         size_t reasm_len;
         size_t reasm_cap;
+        int awaiting_verifier; /* The request has consumed a Schannel sequence number. */
 
         int top_level;
         /*
@@ -825,15 +826,17 @@ static int
 dcerpc_set_uint16(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                   struct dcerpc_iovec *iov, uint16_t value)
 {
+        uint8_t *p;
+        int i;
+
         iov->offset = (iov->offset + 1) & ~1;
         
         if (dcerpc_iov_reserve(ctx, iov, sizeof(uint16_t))) {
                 return -1;
         }
-        if (!dcerpc_pdu_little_endian(pdu)) {
-                *(uint16_t *)(void *)(iov->buf + iov->offset) = htobe16(value);
-        } else {
-                *(uint16_t *)(void *)(iov->buf + iov->offset) = htole16(value);
+        p = iov->buf + iov->offset;
+        for (i = 0; i < 2; i++) {
+                p[dcerpc_pdu_little_endian(pdu) ? i : 1 - i] = (uint8_t)(value >> (8 * i));
         }
         iov->offset += 2;
 
@@ -844,15 +847,17 @@ static int
 dcerpc_set_uint32(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                   struct dcerpc_iovec *iov, uint32_t value)
 {
+        uint8_t *p;
+        int i;
+
         iov->offset = (iov->offset + 3) & ~3;
         
         if (dcerpc_iov_reserve(ctx, iov, sizeof(uint32_t))) {
                 return -1;
         }
-        if (!dcerpc_pdu_little_endian(pdu)) {
-                *(uint32_t *)(void *)(iov->buf + iov->offset) = htobe32(value);
-        } else {
-                *(uint32_t *)(void *)(iov->buf + iov->offset) = htole32(value);
+        p = iov->buf + iov->offset;
+        for (i = 0; i < 4; i++) {
+                p[dcerpc_pdu_little_endian(pdu) ? i : 3 - i] = (uint8_t)(value >> (8 * i));
         }
         iov->offset += 4;
         return 0;
@@ -862,15 +867,17 @@ static int
 dcerpc_set_uint64(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                   struct dcerpc_iovec *iov, uint64_t value)
 {
+        uint8_t *p;
+        int i;
+
         iov->offset = (iov->offset + 7) & ~7;
 
         if (dcerpc_iov_reserve(ctx, iov, sizeof(uint64_t))) {
                 return -1;
         }
-        if (!dcerpc_pdu_little_endian(pdu)) {
-                *(uint64_t *)(void *)(iov->buf + iov->offset) = htobe64(value);
-        } else {
-                *(uint64_t *)(void *)(iov->buf + iov->offset) = htole64(value);
+        p = iov->buf + iov->offset;
+        for (i = 0; i < 8; i++) {
+                p[dcerpc_pdu_little_endian(pdu) ? i : 7 - i] = (uint8_t)(value >> (8 * i));
         }
         iov->offset += 8;
         return 0;
@@ -892,16 +899,18 @@ dcerpc_get_uint16(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                   struct dcerpc_iovec *iov, uint16_t *value)
 {
         uint16_t val;
+        uint8_t *p;
+        int i;
 
         iov->offset = (iov->offset + 1) & ~1;
         
         if (iov->offset + sizeof(uint16_t) > iov->max_offset) {
                 return -1;
         }
-        if (!dcerpc_pdu_little_endian(pdu)) {
-                val = be16toh(*(uint16_t *)(void *)(iov->buf + iov->offset));
-        } else {
-                val = le16toh(*(uint16_t *)(void *)(iov->buf + iov->offset));
+        p = iov->buf + iov->offset;
+        val = 0;
+        for (i = 0; i < 2; i++) {
+                val |= (uint16_t)p[dcerpc_pdu_little_endian(pdu) ? i : 1 - i] << (8 * i);
         }
         *value = val;
         iov->offset += 2;
@@ -913,6 +922,8 @@ dcerpc_get_uint32(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                   struct dcerpc_iovec *iov, uint32_t *value)
 {
         uint32_t val;
+        uint8_t *p;
+        int i;
         
         iov->offset = (iov->offset + 3) & ~3;
         
@@ -920,10 +931,10 @@ dcerpc_get_uint32(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                 return -1;
         }
         
-        if (!dcerpc_pdu_little_endian(pdu)) {
-                val = be32toh(*(uint32_t *)(void *)(iov->buf + iov->offset));
-        } else {
-                val = le32toh(*(uint32_t *)(void *)(iov->buf + iov->offset));
+        p = iov->buf + iov->offset;
+        val = 0;
+        for (i = 0; i < 4; i++) {
+                val |= (uint32_t)p[dcerpc_pdu_little_endian(pdu) ? i : 3 - i] << (8 * i);
         }
         *value = val;
         iov->offset += 4;
@@ -935,16 +946,18 @@ dcerpc_get_uint64(struct dcerpc_context *ctx, struct dcerpc_pdu *pdu,
                   struct dcerpc_iovec *iov, uint64_t *value)
 {
         uint64_t val;
+        uint8_t *p;
+        int i;
 
         iov->offset = (iov->offset + 7) & ~7;
 
         if (iov->offset + sizeof(uint64_t) > iov->max_offset) {
                 return -1;
         }
-        if (!dcerpc_pdu_little_endian(pdu)) {
-                val = be64toh(*(uint64_t *)(void *)(iov->buf + iov->offset));
-        } else {
-                val = le64toh(*(uint64_t *)(void *)(iov->buf + iov->offset));
+        p = iov->buf + iov->offset;
+        val = 0;
+        for (i = 0; i < 8; i++) {
+                val |= (uint64_t)p[dcerpc_pdu_little_endian(pdu) ? i : 7 - i] << (8 * i);
         }
         *value = val;
         iov->offset += 8;
@@ -2636,7 +2649,10 @@ dce_unfragment_auth(struct dcerpc_context *dce, struct dcerpc_pdu *pdu,
                 }
                 if (hdr.auth_length == 0) {
                         if (offset == 0 && hdr.PTYPE == PDU_TYPE_FAULT &&
-                            hdr.frag_length == iov->max_offset) {
+                            hdr.frag_length >= 32 && hdr.frag_length == iov->max_offset) {
+                                /* An unsigned FAULT completes this call without
+                                 * consuming a reply verifier sequence number. */
+                                pdu->awaiting_verifier = 0;
                                 iov->offset = 0;
                                 pdu->direction = saved_dir;
                                 return 0;
@@ -2714,6 +2730,7 @@ dce_unfragment_auth(struct dcerpc_context *dce, struct dcerpc_pdu *pdu,
         if (out <= 0xffff) {
                 first.frag_length = (uint16_t)out;
         }
+        pdu->awaiting_verifier = 0;
         first.auth_length = 0;
         first.pfc_flags |= PFC_LAST_FRAG;
         pdu->direction = DCERPC_ENCODE;
@@ -2956,6 +2973,13 @@ dcerpc_send_pdu_cb_and_free(struct dcerpc_context *dce, struct dcerpc_pdu *pdu,
         dcerpc_cb pdu_cb = pdu->cb;
         void *pdu_cb_data = pdu->cb_data;
 
+        if (pdu->awaiting_verifier) {
+                dce->pipe_failed = 1;
+                if (status == 0) {
+                        dcerpc_set_error(dce, "Schannel exchange ended without a verified reply");
+                        status = -EIO;
+                }
+        }
         dcerpc_untrack(dce, &pdu->pending);
         pdu_cb(dce, status, command_data, pdu_cb_data);
         dcerpc_free_pdu(dce, pdu);
@@ -3258,6 +3282,7 @@ dcerpc_fragment_request_auth(struct dcerpc_context *dce,
                                          "protect the request");
                         return -1;
                 }
+                pdu->awaiting_verifier = 1;
                 o += flen;
                 off += chunk;
         } while (off < stub_len);
@@ -3271,10 +3296,11 @@ static int dcerpc_send_request_frag(struct dcerpc_context *dce,
 
 static void
 dcerpc_frag_write_cb(struct smb2_context *smb2 _U_, int status,
-                     void *command_data _U_, void *private_data)
+                     void *command_data, void *private_data)
 {
         struct dcerpc_pdu *pdu = private_data;
         struct dcerpc_context *dce = pdu->dce;
+        struct smb2_write_reply *rep = command_data;
         int rc;
 
         if (pdu->pending.orphaned) {
@@ -3288,6 +3314,12 @@ dcerpc_frag_write_cb(struct smb2_context *smb2 _U_, int status,
                                             -nterror_to_errno(status), NULL);
                 return;
         }
+        if (rep == NULL || rep->count != pdu->write_length) {
+                dcerpc_set_error(dce, "Incomplete DCERPC fragment WRITE");
+                dcerpc_send_pdu_cb_and_free(dce, pdu, -EIO, NULL);
+                return;
+        }
+        pdu->frag_pos += rep->count;
         rc = dcerpc_send_request_frag(dce, pdu);
         if (rc) {
                 dcerpc_send_pdu_cb_and_free(dce, pdu, rc, NULL);
@@ -3308,7 +3340,6 @@ dcerpc_send_request_frag(struct dcerpc_context *dce, struct dcerpc_pdu *pdu)
         if (!(pdu->hdr.packed_drep[0] & DCERPC_DR_LITTLE_ENDIAN)) {
                 flen = (frag[8] << 8) | frag[9];
         }
-        pdu->frag_pos += flen;
 
         if (frag[3] & PFC_LAST_FRAG) {
                 struct smb2_ioctl_request req;
@@ -3326,12 +3357,16 @@ dcerpc_send_request_frag(struct dcerpc_context *dce, struct dcerpc_pdu *pdu)
 
                 memset(&req, 0, sizeof(req));
                 memcpy(req.file_id, dce->file_id, SMB2_FD_SIZE);
+                pdu->write_length = flen;
                 req.length = flen;
                 req.buf = frag;
                 smb2_pdu = smb2_cmd_write_async(dce->smb2, &req, 0,
                                                 dcerpc_frag_write_cb, pdu);
         }
         if (smb2_pdu == NULL) {
+                if (pdu->awaiting_verifier) {
+                        dce->pipe_failed = 1;
+                }
                 return -ENOMEM;
         }
         smb2_queue_pdu(dce->smb2, smb2_pdu);
@@ -3368,6 +3403,10 @@ dcerpc_call_async(struct dcerpc_context *dce,
         struct dcerpc_iovec iov = {0};
         size_t max_frag, len;
 
+        if (dce->pipe_failed) {
+                dcerpc_set_error(dce, "Schannel exchange failed; open a new RPC association");
+                return -EIO;
+        }
         if (dce->destroying) {
                 return -ECANCELED;
         }
@@ -3394,6 +3433,9 @@ dcerpc_call_async(struct dcerpc_context *dce,
         if (dce->sch != NULL) {
                 if (dcerpc_fragment_request_auth(dce, pdu, iov.buf, len,
                                                  max_frag)) {
+                        if (pdu->awaiting_verifier) {
+                                dce->pipe_failed = 1;
+                        }
                         dcerpc_free_iovec(&iov);
                         dcerpc_free_pdu(dce, pdu);
                         return -1;
@@ -3418,11 +3460,13 @@ dcerpc_call_async(struct dcerpc_context *dce,
         }
         dcerpc_free_iovec(&iov);
 
+        /* Queueing may complete the call inline. */
+        dcerpc_track(dce, &pdu->pending, cb, cb_data);
         if (dcerpc_send_request_frag(dce, pdu)) {
+                dcerpc_untrack(dce, &pdu->pending);
                 dcerpc_free_pdu(dce, pdu);
                 return -ENOMEM;
         }
-        dcerpc_track(dce, &pdu->pending, cb, cb_data);
         return 0;
 }
 
@@ -4177,17 +4221,16 @@ dcerpc_read_yaml_file(const char *filename,
         struct dcerpc_context *dce = NULL;
         struct dcerpc_pdu *pdu = NULL;
         struct dcerpc_iovec iov;
-        struct stat st;
         void *payload = NULL;
         char *filebuf = NULL;
         char root_key[256];
         const char *p;
         const char *start;
         size_t key_len;
-        int fd = -1;
-        ssize_t n;
+        FILE *fp = NULL;
+        size_t n;
         size_t total = 0;
-        size_t file_size;
+        size_t cap = 0;
 
         if (filename == NULL || coder == NULL || decode_size <= 0) {
                 return NULL;
@@ -4198,22 +4241,13 @@ dcerpc_read_yaml_file(const char *filename,
                 goto out;
         }
 
-        fd = open(filename, O_RDONLY);
-        if (fd < 0) {
+        /* stdio rather than open()/read(), so this builds everywhere */
+        fp = fopen(filename, "rb");
+        if (fp == NULL) {
                 dcerpc_set_error(dce, "Failed to open %s: %s",
                                  filename, strerror(errno));
                 goto out;
         }
-        if (fstat(fd, &st) < 0) {
-                dcerpc_set_error(dce, "Failed to stat %s: %s",
-                                 filename, strerror(errno));
-                goto out;
-        }
-        if (st.st_size < 0) {
-                dcerpc_set_error(dce, "Invalid size for %s", filename);
-                goto out;
-        }
-        file_size = (size_t)st.st_size;
 
         pdu = dcerpc_allocate_pdu(dce, DCERPC_DECODE | ENCODING_YAML,
                                   decode_size);
@@ -4221,28 +4255,36 @@ dcerpc_read_yaml_file(const char *filename,
                 goto out;
         }
 
-        /* Decoding copies what it keeps, so the file buffer is temporary */
-        filebuf = malloc(file_size + 1);
-        if (filebuf == NULL) {
-                dcerpc_set_error(dce, "Failed to allocate buffer for %s",
-                                 filename);
-                goto out;
-        }
+        /*
+         * Read it all, growing the buffer as needed and keeping a byte for
+         * the terminator. Decoding copies what it keeps, so the file
+         * buffer is temporary.
+         */
+        for (;;) {
+                if (cap - total < 4096 + 1) {
+                        char *nbuf;
 
-        while (total < file_size) {
-                n = read(fd, filebuf + total, file_size - total);
-                if (n < 0) {
-                        dcerpc_set_error(dce, "Failed to read %s: %s",
-                                         filename, strerror(errno));
-                        goto out;
+                        cap = cap ? cap * 2 : 8192;
+                        nbuf = realloc(filebuf, cap);
+                        if (nbuf == NULL) {
+                                dcerpc_set_error(dce, "Failed to allocate "
+                                                 "buffer for %s", filename);
+                                goto out;
+                        }
+                        filebuf = nbuf;
                 }
+                n = fread(filebuf + total, 1, cap - total - 1, fp);
+                total += n;
                 if (n == 0) {
                         break;
                 }
-                total += (size_t)n;
         }
-        close(fd);
-        fd = -1;
+        if (ferror(fp)) {
+                dcerpc_set_error(dce, "Failed to read %s", filename);
+                goto out;
+        }
+        fclose(fp);
+        fp = NULL;
         filebuf[total] = '\0';
 
         /*
@@ -4300,8 +4342,8 @@ dcerpc_read_yaml_file(const char *filename,
 
 out:
         free(filebuf);
-        if (fd >= 0) {
-                close(fd);
+        if (fp) {
+                fclose(fp);
         }
         if (pdu) {
                 dcerpc_free_pdu(dce, pdu);

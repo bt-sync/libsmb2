@@ -50,6 +50,10 @@ const char *nterror_to_str(uint32_t status) {
                 return "STATUS_SHUTDOWN";
         case SMB2_STATUS_PENDING:
                 return "STATUS_PENDING";
+        case SMB2_STATUS_NOTIFY_CLEANUP:
+                return "STATUS_NOTIFY_CLEANUP";
+        case SMB2_STATUS_NOTIFY_ENUM_DIR:
+                return "STATUS_NOTIFY_ENUM_DIR";
         case SMB2_STATUS_NO_MORE_FILES:
                 return "STATUS_NO_MORE_FILES";
         case SMB2_STATUS_UNSUCCESSFUL:
@@ -868,6 +872,8 @@ const char *nterror_to_str(uint32_t status) {
                 return "SMB2_STATUS_NO_USER_SESSION_KEY";
         case SMB2_STATUS_USER_SESSION_DELETED:
                 return "SMB2_STATUS_USER_SESSION_DELETED";
+        case SMB2_STATUS_NETWORK_SESSION_EXPIRED:
+                return "SMB2_STATUS_NETWORK_SESSION_EXPIRED";
         case SMB2_STATUS_RESOURCE_LANG_NOT_FOUND:
                 return "SMB2_STATUS_RESOURCE_LANG_NOT_FOUND";
         case SMB2_STATUS_INSUFF_SERVER_RESOURCES:
@@ -1085,7 +1091,7 @@ int nterror_to_errno(uint32_t status) {
         case SMB2_STATUS_PENDING:
                 return EAGAIN;
         case SMB2_STATUS_SHUTDOWN:
-                return -(int)SMB2_STATUS_SHUTDOWN;
+                return EIO;
         case SMB2_STATUS_NO_SUCH_FILE:
         case SMB2_STATUS_NO_SUCH_DEVICE:
         case SMB2_STATUS_BAD_NETWORK_NAME:
@@ -1120,7 +1126,6 @@ int nterror_to_errno(uint32_t status) {
         case SMB2_STATUS_PORT_CONNECTION_REFUSED:
         case SMB2_STATUS_THREAD_IS_TERMINATING:
         case SMB2_STATUS_PRIVILEGE_NOT_HELD:
-        case SMB2_STATUS_FILE_IS_A_DIRECTORY:
         case SMB2_STATUS_FILE_RENAMED:
         case SMB2_STATUS_PROCESS_IS_TERMINATING:
         case SMB2_STATUS_CANNOT_DELETE:
@@ -1147,6 +1152,7 @@ int nterror_to_errno(uint32_t status) {
         case SMB2_STATUS_IO_REPARSE_TAG_NOT_HANDLED:
         case SMB2_STATUS_REPARSE_POINT_NOT_RESOLVED:
                 return ENOLINK;
+        case SMB2_STATUS_FILE_IS_A_DIRECTORY:
         case SMB2_STATUS_DIRECTORY_IS_A_REPARSE_POINT:
                 return EISDIR;
         case SMB2_STATUS_STOPPED_ON_SYMLINK:
@@ -1193,6 +1199,10 @@ int nterror_to_errno(uint32_t status) {
                 ** retry when any of these are received.
                 */
                 return ENETRESET;
+        case SMB2_STATUS_NETWORK_SESSION_EXPIRED:
+        case SMB2_STATUS_USER_SESSION_DELETED:
+                /* the session has to be set up again before any retry */
+                return ENOTCONN;
         case SMB2_STATUS_PATH_NOT_COVERED:
                 /* 
                 ** We do not have an errno which can be an equivalent of this

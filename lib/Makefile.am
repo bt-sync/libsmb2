@@ -7,38 +7,23 @@ libsmb2_la_CPPFLAGS = -I$(abs_top_srcdir)/include \
 		      "-D_U_=__attribute__((unused))"
 
 libsmb2_la_SOURCES = \
-	aes.h \
-	aes_reference.c \
-	aes.c \
-	aes128ccm.h \
-	aes_apple.c \
-	aes128ccm.c \
 	alloc.c \
 	asn1-ber.c \
 	compat.c \
 	compat.h \
 	errors.c \
 	init.c \
-	hmac.c \
-	hmac-md5.h \
-	hmac-md5.c \
 	krb5-wrapper.h \
 	krb5-wrapper.c \
 	libsmb2.c \
-	md4.h \
-	md4c.c \
-	md5.h \
-	md5.c \
 	ntlmssp.h \
-	ntlmssp.c \
+	ntlmssp-unsupported.c \
+	smb2-crypto.h \
+	smb2-crypto.c \
 	pdu.c \
 	quic.c \
 	smbdirect.c \
-	sha.h \
-	sha-private.h \
-	sha1.c \
-	sha224-256.c \
-	sha384-512.c \
+	smbiocp.c \
 	smb2-cmd-cancel.c \
 	smb2-cmd-close.c \
 	smb2-cmd-create.c \
@@ -70,6 +55,8 @@ libsmb2_la_SOURCES = \
 	smb2-signing.c \
 	socket.c \
 	spnego-wrapper.c \
+	sspi-wrapper.h \
+	sspi-wrapper.c \
 	sync.c \
 	timestamps.c \
 	unicode.c \
@@ -82,7 +69,8 @@ SOAGE=0
 libsmb2_la_LDFLAGS = \
 	-version-info $(SOCURRENT):$(SOREVISION):$(SOAGE) -bindir $(bindir) \
 	-no-undefined -export-symbols $(srcdir)/libsmb2.syms $(MAYBE_LIBKRB5) \
-	$(MAYBE_LIBQUIC) $(MAYBE_LIBRDMACM)
+	$(MAYBE_LIBQUIC) $(MAYBE_LIBRDMACM) $(MAYBE_LIBCRYPTO)
+libsmb2_la_LIBADD = $(LIBSOCKET)
 libsmb2_la_DEPENDENCIES = $(srcdir)/libsmb2.syms
 
 dist_noinst_DATA = libsmb2.syms

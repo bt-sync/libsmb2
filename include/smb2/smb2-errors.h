@@ -36,6 +36,8 @@
 #define SMB2_STATUS_SUCCESS                            0x00000000
 #define SMB2_STATUS_SHUTDOWN                           0xffffffff
 #define SMB2_STATUS_PENDING                            0x00000103
+#define SMB2_STATUS_NOTIFY_CLEANUP                     0x0000010B
+#define SMB2_STATUS_NOTIFY_ENUM_DIR                    0x0000010C
 #define SMB2_STATUS_SMB_BAD_FID                        0x00060001
 #define SMB2_STATUS_NO_MORE_FILES                      0x80000006
 #define SMB2_STATUS_UNSUCCESSFUL                       0xC0000001
@@ -446,6 +448,7 @@
 #define SMB2_STATUS_FS_DRIVER_REQUIRED                 0xC000019C
 #define SMB2_STATUS_NO_USER_SESSION_KEY                0xC0000202
 #define SMB2_STATUS_USER_SESSION_DELETED               0xC0000203
+#define SMB2_STATUS_NETWORK_SESSION_EXPIRED            0xC000035C
 #define SMB2_STATUS_RESOURCE_LANG_NOT_FOUND            0xC0000204
 #define SMB2_STATUS_INSUFF_SERVER_RESOURCES            0xC0000205
 #define SMB2_STATUS_INVALID_BUFFER_SIZE                0xC0000206
