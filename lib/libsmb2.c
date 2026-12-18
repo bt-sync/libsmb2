@@ -973,6 +973,27 @@ static int smb2_create_signing_key(struct smb2_context *smb2)
         return -1;
 }
 
+#if !defined(HAVE_LIBKRB5) && defined(HAVE_SSPI)
+/* The final session setup reply: its token, if any, has to complete the
+ * SSPI context, and with mutual authentication it cannot complete without */
+static int
+sspi_verify_final_token(struct smb2_context *smb2, void *auth_data,
+                        struct smb2_session_setup_reply *rep)
+{
+        if (rep != NULL && rep->security_buffer &&
+            sspi_session_request(smb2, auth_data, rep->security_buffer,
+                                 rep->security_buffer_length) < 0) {
+                return -1;
+        }
+        if (!sspi_session_complete(auth_data)) {
+                smb2_set_error(smb2, "Session setup succeeded without the "
+                               "server proving its identity");
+                return -1;
+        }
+        return 0;
+}
+#endif
+
 static time_t
 session_auth_expiry(struct smb2_context *smb2, void *auth_data)
 {
@@ -1069,12 +1090,10 @@ session_setup_cb(struct smb2_context *smb2, int status,
                 }
        }
 #elif defined(HAVE_SSPI)
-        if (smb2->sec == SMB2_SEC_KRB5 && rep->security_buffer &&
-            sspi_session_request(smb2, c_data->auth_data,
-                                 rep->security_buffer,
-                                 rep->security_buffer_length) < 0) {
-                /* the server's mutual authentication token did not verify:
-                 * STATUS_SUCCESS alone does not prove the server's identity */
+        /* STATUS_SUCCESS alone does not prove the server's identity: its
+         * mutual authentication token has to be there and verify */
+        if (smb2->sec == SMB2_SEC_KRB5 &&
+            sspi_verify_final_token(smb2, c_data->auth_data, rep) < 0) {
                 smb2_close_context(smb2);
                 c_data->cb(smb2, -EACCES, NULL, c_data->cb_data);
                 free_c_data(smb2, c_data);
@@ -1361,25 +1380,22 @@ reauth_cb(struct smb2_context *smb2, int status,
                 return;
         }
 
-        if (rep != NULL && rep->security_buffer) {
-                /* the server's mutual authentication token */
+        /* the server's mutual authentication token */
 #if defined(HAVE_LIBKRB5)
-                if (krb5_session_request(smb2, r->auth_data,
-                                         rep->security_buffer,
-                                         rep->security_buffer_length) < 0 &&
-                    smb2->sec == SMB2_SEC_IAKERB) {
-                        reauth_done(smb2, r, -EACCES);
-                        return;
-                }
-#elif defined(HAVE_SSPI)
-                if (sspi_session_request(smb2, r->auth_data,
-                                         rep->security_buffer,
-                                         rep->security_buffer_length) < 0) {
-                        reauth_done(smb2, r, -EACCES);
-                        return;
-                }
-#endif
+        if (rep != NULL && rep->security_buffer &&
+            krb5_session_request(smb2, r->auth_data,
+                                 rep->security_buffer,
+                                 rep->security_buffer_length) < 0 &&
+            smb2->sec == SMB2_SEC_IAKERB) {
+                reauth_done(smb2, r, -EACCES);
+                return;
         }
+#elif defined(HAVE_SSPI)
+        if (sspi_verify_final_token(smb2, r->auth_data, rep) < 0) {
+                reauth_done(smb2, r, -EACCES);
+                return;
+        }
+#endif
         if (verify_reauth_reply_signature(smb2) < 0) {
                 reauth_done(smb2, r, -EACCES);
                 return;

@@ -355,6 +355,12 @@ sspi_get_expiry(struct sspi_auth_data *auth_data)
 }
 
 int
+sspi_session_complete(struct sspi_auth_data *auth_data)
+{
+        return auth_data->done;
+}
+
+int
 sspi_session_get_session_key(struct smb2_context *smb2,
                              struct sspi_auth_data *auth_data)
 {

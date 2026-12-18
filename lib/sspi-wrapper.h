@@ -65,6 +65,11 @@ sspi_get_output_token_length(struct sspi_auth_data *auth_data);
 time_t
 sspi_get_expiry(struct sspi_auth_data *auth_data);
 
+/* Whether InitializeSecurityContext completed: with mutual authentication,
+ * only once the server's token verified */
+int
+sspi_session_complete(struct sspi_auth_data *auth_data);
+
 /* Copy the session key into smb2->session_key */
 int
 sspi_session_get_session_key(struct smb2_context *smb2,
