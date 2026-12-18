@@ -872,6 +872,8 @@ const char *nterror_to_str(uint32_t status) {
                 return "SMB2_STATUS_NO_USER_SESSION_KEY";
         case SMB2_STATUS_USER_SESSION_DELETED:
                 return "SMB2_STATUS_USER_SESSION_DELETED";
+        case SMB2_STATUS_NETWORK_SESSION_EXPIRED:
+                return "SMB2_STATUS_NETWORK_SESSION_EXPIRED";
         case SMB2_STATUS_RESOURCE_LANG_NOT_FOUND:
                 return "SMB2_STATUS_RESOURCE_LANG_NOT_FOUND";
         case SMB2_STATUS_INSUFF_SERVER_RESOURCES:
@@ -1197,6 +1199,10 @@ int nterror_to_errno(uint32_t status) {
                 ** retry when any of these are received.
                 */
                 return ENETRESET;
+        case SMB2_STATUS_NETWORK_SESSION_EXPIRED:
+        case SMB2_STATUS_USER_SESSION_DELETED:
+                /* the session has to be set up again before any retry */
+                return ENOTCONN;
         case SMB2_STATUS_PATH_NOT_COVERED:
                 /* 
                 ** We do not have an errno which can be an equivalent of this
