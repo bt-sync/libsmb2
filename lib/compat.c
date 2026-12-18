@@ -33,19 +33,6 @@
 #define getpid_num() 0	
 #endif
 
-/* Existing MinGW DLLs export these libc shims. */
-#if defined(__MINGW32__) && defined(smb2_EXPORTS)
-int random(void)
-{
-        return rand();
-}
-
-void srandom(unsigned int seed)
-{
-        srand(seed);
-}
-#endif
-
 #ifdef _XBOX
 int gethostname(char *name, size_t len)
 {
