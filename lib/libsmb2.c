@@ -1054,11 +1054,16 @@ session_setup_cb(struct smb2_context *smb2, int status,
                 }
        }
 #elif defined(HAVE_SSPI)
-        if (smb2->sec == SMB2_SEC_KRB5 && rep->security_buffer) {
-                /* the server's mutual authentication token, as above */
-                sspi_session_request(smb2, c_data->auth_data,
-                                     rep->security_buffer,
-                                     rep->security_buffer_length);
+        if (smb2->sec == SMB2_SEC_KRB5 && rep->security_buffer &&
+            sspi_session_request(smb2, c_data->auth_data,
+                                 rep->security_buffer,
+                                 rep->security_buffer_length) < 0) {
+                /* the server's mutual authentication token did not verify:
+                 * STATUS_SUCCESS alone does not prove the server's identity */
+                smb2_close_context(smb2);
+                c_data->cb(smb2, -EACCES, NULL, c_data->cb_data);
+                free_c_data(smb2, c_data);
+                return;
         }
 #endif
 
