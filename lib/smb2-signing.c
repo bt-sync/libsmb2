@@ -167,7 +167,7 @@ smb2_pdu_add_signature(struct smb2_context *smb2,
         struct smb2_iovec *iov = NULL;
         int niov;
 
-        if (pdu->header.command == SMB2_SESSION_SETUP) {
+        if (pdu->header.command == SMB2_SESSION_SETUP && !pdu->reauth) {
                 /* the first session setup response with ok status
                  * is the first signed message
                  */

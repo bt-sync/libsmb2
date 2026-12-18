@@ -203,6 +203,9 @@ struct smb2_context {
 #endif
 
         enum smb2_sec sec;
+        /* end of the Kerberos ticket the session authenticated with, Unix
+         * time, 0 if unknown; see smb2_get_session_expiry() */
+        time_t session_expiry;
 
         uint16_t security_mode;
         uint32_t capabilities;
@@ -441,6 +444,9 @@ struct smb2_pdu {
         /* callback that frees the any additional memory allocated in the payload.
          * Or null if no additional memory needs to be freed.
          */
+        /* a SESSION_SETUP re-authenticating an established session, which
+         * is signed or sealed like any other request of the session */
+        int reauth;
         smb2_free_payload free_payload;
 
         /* For sending/receiving

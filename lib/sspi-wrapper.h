@@ -19,6 +19,8 @@
 #ifndef _SSPI_WRAPPER_H_
 #define _SSPI_WRAPPER_H_
 
+#include <time.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -58,6 +60,10 @@ sspi_get_output_token_buffer(struct sspi_auth_data *auth_data);
 
 int
 sspi_get_output_token_length(struct sspi_auth_data *auth_data);
+
+/* When the ticket behind the context ends, Unix time, 0 if unknown */
+time_t
+sspi_get_expiry(struct sspi_auth_data *auth_data);
 
 /* Copy the session key into smb2->session_key */
 int

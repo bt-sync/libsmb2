@@ -622,7 +622,8 @@ int smb2_delegate_credentials(struct smb2_context *in, struct smb2_context *out)
  *
  * The handle is copied, not owned: it must stay valid until the connect
  * callback has been called, and the caller frees it. One handle can serve
- * any number of contexts.
+ * any number of contexts. smb2_session_reauth_async() uses it again, so it
+ * must also outlive any re-authentication.
  *
  * Without it, SMB2_SEC_KRB5 on windows (the default when the server offers
  * Kerberos) uses the user, domain and password if a password is set, else
@@ -743,6 +744,28 @@ int smb2_disconnect_share(struct smb2_context *smb2);
  * -errno : tree wasn't connected
  */
 int smb2_select_tree_id(struct smb2_context *smb2, uint32_t tree_id);
+
+/*
+ * Re-authenticates the connected Kerberos session with a new ticket from
+ * the same credentials, before the current one ends (MS-SMB2 3.2.4.2.3).
+ * The session keeps its keys, tree connects and open files.
+ *
+ * Returns 0 if the request was queued, in which case cb is called with
+ * status 0 once the server accepted it, or with the NT status or -errno it
+ * failed with. Returns -errno, and does not call cb, if it could not be
+ * queued: -EINVAL without a Kerberos session, -ENOTSUP without Kerberos
+ * support.
+ */
+int smb2_session_reauth_async(struct smb2_context *smb2,
+                              smb2_command_cb cb, void *cb_data);
+
+/*
+ * When the Kerberos ticket of the session ends, as Unix time: once it has,
+ * the server may refuse the session (STATUS_NETWORK_SESSION_EXPIRED)
+ * until it is re-authenticated. 0 if unknown or not Kerberos. Updated by
+ * the session setup of a connect and by smb2_session_reauth_async().
+ */
+time_t smb2_get_session_expiry(struct smb2_context *smb2);
 
 struct smb2_pdu;
 

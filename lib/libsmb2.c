@@ -973,6 +973,21 @@ static int smb2_create_signing_key(struct smb2_context *smb2)
         return -1;
 }
 
+static time_t
+session_auth_expiry(struct smb2_context *smb2, void *auth_data)
+{
+        if (smb2->sec == SMB2_SEC_NTLMSSP || auth_data == NULL) {
+                return 0;
+        }
+#if defined(HAVE_LIBKRB5)
+        return krb5_get_expiry(auth_data);
+#elif defined(HAVE_SSPI)
+        return sspi_get_expiry(auth_data);
+#else
+        return 0;
+#endif
+}
+
 static void
 session_setup_cb(struct smb2_context *smb2, int status,
                  void *command_data, void *private_data)
@@ -1066,6 +1081,7 @@ session_setup_cb(struct smb2_context *smb2, int status,
                 return;
         }
 #endif
+        smb2->session_expiry = session_auth_expiry(smb2, c_data->auth_data);
 
 
         if (smb2->sign || smb2->seal || smb2->dialect == SMB2_VERSION_0311) {
@@ -1246,6 +1262,221 @@ send_session_setup_request(struct smb2_context *smb2,
         }
 
         return 0;
+}
+
+/*
+ * Re-authentication of an established session (MS-SMB2 3.2.4.2.3): the
+ * same SESSION_SETUP exchange on the session's own id, with a new token
+ * from the same credentials. The session keeps its keys, its preauth hash,
+ * its tree connects and its open files; only its expiration moves.
+ */
+struct reauth_data {
+        smb2_command_cb cb;
+        void *cb_data;
+        void *auth_data;
+        int legs;
+};
+
+static void
+free_reauth_data(struct reauth_data *r)
+{
+        if (r->auth_data != NULL) {
+#if defined(HAVE_LIBKRB5)
+                krb5_free_auth_data(r->auth_data);
+#elif defined(HAVE_SSPI)
+                sspi_free_auth_data(r->auth_data);
+#endif
+        }
+        free(r);
+}
+
+static void
+reauth_done(struct smb2_context *smb2, struct reauth_data *r, int status)
+{
+        r->cb(smb2, status, NULL, r->cb_data);
+        free_reauth_data(r);
+}
+
+static int
+send_reauth_request(struct smb2_context *smb2, struct reauth_data *r,
+                    unsigned char *buf, int len);
+
+static int
+verify_reauth_reply_signature(struct smb2_context *smb2)
+{
+        uint8_t signature[16];
+
+        /* a reply inside a transform header is authenticated by its tag */
+        if (!smb2->sign || smb2->enc) {
+                return 0;
+        }
+        if (!(smb2->hdr.flags & SMB2_FLAGS_SIGNED)) {
+                smb2_set_error(smb2, "Re-authentication reply is not signed "
+                               "but signing is required");
+                return -1;
+        }
+        memcpy(&signature[0], &smb2->in.iov[1].buf[48], 16);
+        if (smb2_calc_signature(smb2, &smb2->in.iov[1].buf[48],
+                                &smb2->in.iov[1], smb2->in.niov - 1) < 0) {
+                return -1;
+        }
+        if (memcmp(&signature[0], &smb2->in.iov[1].buf[48], 16)) {
+                smb2_set_error(smb2, "Wrong signature in the re-authentication "
+                               "reply");
+                return -1;
+        }
+        return 0;
+}
+
+static void
+reauth_cb(struct smb2_context *smb2, int status,
+          void *command_data, void *private_data)
+{
+        struct reauth_data *r = private_data;
+        struct smb2_session_setup_reply *rep = command_data;
+        int ret;
+
+        if (status == SMB2_STATUS_MORE_PROCESSING_REQUIRED &&
+            rep != NULL && rep->security_buffer) {
+                if (++r->legs > SMB2_MAX_SESSION_SETUP_LEGS) {
+                        smb2_set_error(smb2, "re-authentication needs more "
+                                       "than %d legs",
+                                       SMB2_MAX_SESSION_SETUP_LEGS);
+                        reauth_done(smb2, r, -EACCES);
+                        return;
+                }
+                if ((ret = send_reauth_request(smb2, r, rep->security_buffer,
+                                               rep->security_buffer_length)) < 0) {
+                        reauth_done(smb2, r, ret);
+                }
+                return;
+        }
+        if (status != SMB2_STATUS_SUCCESS) {
+                if (status > 0 || status <= -0x10000) {
+                        smb2_set_nterror(smb2, status, "Re-authentication "
+                                         "failed with (0x%08x) %s",
+                                         status, nterror_to_str(status));
+                }
+                reauth_done(smb2, r, status);
+                return;
+        }
+
+        if (rep != NULL && rep->security_buffer) {
+                /* the server's mutual authentication token */
+#if defined(HAVE_LIBKRB5)
+                if (krb5_session_request(smb2, r->auth_data,
+                                         rep->security_buffer,
+                                         rep->security_buffer_length) < 0 &&
+                    smb2->sec == SMB2_SEC_IAKERB) {
+                        reauth_done(smb2, r, -EACCES);
+                        return;
+                }
+#elif defined(HAVE_SSPI)
+                if (sspi_session_request(smb2, r->auth_data,
+                                         rep->security_buffer,
+                                         rep->security_buffer_length) < 0) {
+                        reauth_done(smb2, r, -EACCES);
+                        return;
+                }
+#endif
+        }
+        if (verify_reauth_reply_signature(smb2) < 0) {
+                reauth_done(smb2, r, -EACCES);
+                return;
+        }
+
+        smb2->session_expiry = session_auth_expiry(smb2, r->auth_data);
+        reauth_done(smb2, r, 0);
+}
+
+/* Returns 0 for success and -errno for failure */
+static int
+send_reauth_request(struct smb2_context *smb2, struct reauth_data *r,
+                    unsigned char *buf, int len)
+{
+        struct smb2_session_setup_request req;
+        struct smb2_pdu *pdu;
+
+        memset(&req, 0, sizeof(struct smb2_session_setup_request));
+        req.security_mode = (uint8_t)smb2_request_security_mode(smb2);
+#if defined(HAVE_LIBKRB5)
+        if (krb5_session_request(smb2, r->auth_data, buf, len) < 0) {
+                return -EACCES;
+        }
+        req.security_buffer_length =
+                krb5_get_output_token_length(r->auth_data);
+        req.security_buffer = krb5_get_output_token_buffer(r->auth_data);
+#elif defined(HAVE_SSPI)
+        if (sspi_session_request(smb2, r->auth_data, buf, len) < 0) {
+                return -EACCES;
+        }
+        req.security_buffer_length =
+                sspi_get_output_token_length(r->auth_data);
+        req.security_buffer = sspi_get_output_token_buffer(r->auth_data);
+#endif
+
+        pdu = smb2_cmd_session_setup_async(smb2, &req, reauth_cb, r);
+        if (pdu == NULL) {
+                return -ENOMEM;
+        }
+        pdu->reauth = 1;
+        if (smb2->seal) {
+                pdu->seal = 1;
+        }
+        smb2_queue_pdu(smb2, pdu);
+        if (smb2->queue_rejected) {
+                return -EIO;
+        }
+        return 0;
+}
+
+int
+smb2_session_reauth_async(struct smb2_context *smb2,
+                          smb2_command_cb cb, void *cb_data)
+{
+        struct reauth_data *r;
+        int ret;
+
+#if !defined(HAVE_LIBKRB5) && !defined(HAVE_SSPI)
+        smb2_set_error(smb2, "re-authentication needs Kerberos (libkrb5 "
+                       "or SSPI)");
+        return -ENOTSUP;
+#else
+        if (smb2->session_id == 0 || smb2->sec == SMB2_SEC_NTLMSSP) {
+                smb2_set_error(smb2, "no Kerberos session to re-authenticate");
+                return -EINVAL;
+        }
+
+        r = calloc(1, sizeof(struct reauth_data));
+        if (r == NULL) {
+                smb2_set_error(smb2, "Failed to allocate reauth_data");
+                return -ENOMEM;
+        }
+        r->cb = cb;
+        r->cb_data = cb_data;
+#if defined(HAVE_LIBKRB5)
+        r->auth_data = krb5_negotiate_reply(smb2, smb2->server, smb2->domain,
+                                            smb2->user, smb2->password);
+#else
+        r->auth_data = sspi_negotiate_reply(smb2, smb2->server, smb2->domain,
+                                            smb2->user, smb2->password);
+#endif
+        if (r->auth_data == NULL) {
+                free(r);
+                return -EACCES;
+        }
+        if ((ret = send_reauth_request(smb2, r, NULL, 0)) < 0) {
+                free_reauth_data(r);
+                return ret;
+        }
+        return 0;
+#endif
+}
+
+time_t
+smb2_get_session_expiry(struct smb2_context *smb2)
+{
+        return smb2->session_expiry;
 }
 
 static void

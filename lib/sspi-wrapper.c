@@ -69,7 +69,20 @@ struct sspi_auth_data {
         wchar_t *target;        /* cifs/<server> */
         void *out;              /* allocated by SSPI */
         unsigned long out_len;
+        time_t expiry;          /* of the ticket, Unix time, 0 if unknown */
 };
+
+static time_t
+sspi_time_to_unix(const TimeStamp *ts)
+{
+        uint64_t t = ((uint64_t)(uint32_t)ts->HighPart << 32) | ts->LowPart;
+
+        /* 100 ns units since 1601; the largest value means it never ends */
+        if (t == 0 || t >= 0x7fffffffffffffffULL) {
+                return 0;
+        }
+        return (time_t)(t / 10000000ULL) - (time_t)11644473600LL;
+}
 
 static void
 set_sspi_error(struct smb2_context *smb2, const char *func,
@@ -212,6 +225,7 @@ sspi_step(struct smb2_context *smb2, struct sspi_auth_data *auth_data,
         auth_data->have_ctx = 1;
         auth_data->out = out_buf.pvBuffer;
         auth_data->out_len = out_buf.cbBuffer;
+        auth_data->expiry = sspi_time_to_unix(&expiry);
         if (status == SEC_E_OK) {
                 auth_data->done = 1;
         }
@@ -332,6 +346,12 @@ int
 sspi_get_output_token_length(struct sspi_auth_data *auth_data)
 {
         return (int)auth_data->out_len;
+}
+
+time_t
+sspi_get_expiry(struct sspi_auth_data *auth_data)
+{
+        return auth_data->expiry;
 }
 
 int

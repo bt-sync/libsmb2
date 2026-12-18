@@ -574,6 +574,7 @@ krb5_session_request(struct smb2_context *smb2,
                      unsigned char *buf, int len)
 {
         uint32_t maj, min;
+        OM_uint32 time_rec = 0;
         gss_buffer_desc *input_token = NULL;
         gss_buffer_desc token = GSS_C_EMPTY_BUFFER;
         unsigned char *reframed = NULL, *out_tok;
@@ -645,8 +646,12 @@ krb5_session_request(struct smb2_context *smb2,
                                    NULL,
                                    &auth_data->output_token,
                                    NULL,
-                                   NULL);
+                                   &time_rec);
         free(reframed);
+        if (!GSS_ERROR(maj)) {
+                auth_data->expiry = time_rec == 0 || time_rec == GSS_C_INDEFINITE ?
+                        0 : time(NULL) + (time_t)time_rec;
+        }
 
         /* GSS_C_MUTUAL_FLAG expects the acceptor to send a token so
          * a second call to gss_init_sec_context is required to complete the session.
@@ -1520,6 +1525,12 @@ krb5_free_server_credentials(struct smb2_server *server)
         }
         krb5_free_auth_data(server->auth_data);
         server->auth_data = NULL;
+}
+
+time_t
+krb5_get_expiry(struct private_auth_data *auth_data)
+{
+        return auth_data->expiry;
 }
 
 int

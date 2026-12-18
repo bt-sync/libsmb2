@@ -84,6 +84,7 @@ struct private_auth_data {
         krb5_principal principal;
         krb5_keytab keytab;
         krb5_creds server_cred;
+        time_t expiry;          /* of the context, Unix time, 0 if unknown */
 };
 
 void
@@ -94,6 +95,10 @@ krb5_get_output_token_buffer(struct private_auth_data *auth_data);
 
 int
 krb5_get_output_token_length(struct private_auth_data *auth_data);
+
+/* When the context ends, Unix time, 0 if unknown */
+time_t
+krb5_get_expiry(struct private_auth_data *auth_data);
 
 struct private_auth_data *
 krb5_negotiate_reply(struct smb2_context *smb2,

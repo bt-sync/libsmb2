@@ -113,6 +113,7 @@ smb2_get_pdu_message_id
 smb2_get_server_guid
 smb2_get_session_id
 smb2_get_tree_id_for_pdu
+smb2_get_session_expiry
 smb2_get_uint32
 smb2_get_user
 smb2_get_workstation
@@ -163,6 +164,7 @@ smb2_server_side_copy_async
 smb2_service
 smb2_service_fd
 smb2_set_authentication
+smb2_session_reauth_async
 smb2_set_client_guid
 smb2_set_domain
 smb2_set_error
